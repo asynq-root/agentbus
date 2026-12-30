@@ -529,12 +529,12 @@ func TestOneEndpointStartsEveryTurn(t *testing.T) {
 	// GET /api/v0/keys/{id}/signins and DELETE
 	// /api/v0/keys/{id}/signins/{signin}, a key's cockpit sign-ins listed and
 	// ended (0.7.7): none starts a turn. 103 since the nine routes of a copy's
-	// changes went (0.7.7).
-	if len(ops) != 103 {
-		t.Errorf("%d endpoints, want 103: %v", len(ops), ops)
+	// changes went (0.7.7). 104 with GET /api/v0/turns/{id}/reply.
+	if len(ops) != 104 {
+		t.Errorf("%d endpoints, want 104: %v", len(ops), ops)
 	}
 	for _, want := range []string{"POST /api/v0/turns", "GET /api/v0/turns", "GET /api/v0/turns/{id}", "POST /api/v0/turns/{id}/stop",
-		"GET /api/v0/turns/{id}/calls/{call}", "GET /api/v0/turns/{id}/calls/{call}/pieces/{n}", "GET /api/v0/sessions/{id}/events"} {
+		"GET /api/v0/turns/{id}/reply", "GET /api/v0/turns/{id}/calls/{call}", "GET /api/v0/turns/{id}/calls/{call}/pieces/{n}", "GET /api/v0/sessions/{id}/events"} {
 		if !slices.Contains(ops, want) {
 			t.Errorf("%s is not in the description", want)
 		}
