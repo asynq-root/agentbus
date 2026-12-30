@@ -400,6 +400,26 @@ func (m *memKeys) RevokeKeyBy(_, id string, by *queue.By, actor json.RawMessage)
 	return k.k, nil
 }
 
+func (m *memKeys) ReplaceKeySecret(_, id string, by *queue.By, _, hash string, actor json.RawMessage, now time.Time) (queue.Key, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.live(refOf(by)); err != nil {
+		return queue.Key{}, err
+	}
+	k, ok := m.keys[id]
+	if !ok || k.revoked {
+		return queue.Key{}, queue.ErrNotFound
+	}
+	if k.hash == "" {
+		return queue.Key{}, queue.ErrNoSecret
+	}
+	k.hash = hash
+	m.n++
+	old := queue.SignIn{ID: fmt.Sprintf("si_%016x", m.n), Key: k.k.ID, KeyName: k.k.Name, Why: queue.SecretReplaced}
+	m.due = append(m.due, queue.Due{What: queue.DueSignInEnded, ID: old.ID, SignIn: old, Actor: actor, At: now.UnixNano()})
+	return m.full(k), nil
+}
+
 func (m *memKeys) KeyUsed(id string, now time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

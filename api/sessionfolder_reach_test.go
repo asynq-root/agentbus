@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/staysup/agentbus/event"
+	"github.com/staysup/agentbus/packages/packagestest"
 	"github.com/staysup/agentbus/queue"
 	"github.com/staysup/agentbus/run"
 	"github.com/staysup/agentbus/store"
@@ -28,7 +29,7 @@ func TestSessionFromFolderHeldToTurnReach(t *testing.T) {
 	grants := map[string]run.Grant{}
 	e.api.cfg.RunnerTokens = fakeTurns(e.store, grants)
 	copier := saveCopyAgent(t, e, `{"name":"Copier","harness":"claude","access":"subscription","mode":"copy"}`)
-	direct := saveAgent(t, e, "POST", "/api/v0/agents", `{"name":"Direct","harness":"claude","access":"subscription","mode":"direct","box":"none"}`)
+	direct := saveAgent(t, e, "POST", "/api/v0/agents", packagestest.Agent(`{"name":"Direct","harness":"claude","access":"subscription","mode":"direct","box":"none"}`))
 	held, machine := e.folderRef(t, t.TempDir())
 	other, _ := e.folderRef(t, t.TempDir())
 	// A copy turn in a copy of held; a direct turn in held as it is (so
@@ -58,8 +59,8 @@ func TestSessionFromFolderHeldToTurnReach(t *testing.T) {
 	gone := func(tok, body string) {
 		t.Helper()
 		sessions, workspaces := countKindAPI(t, e, event.SessionCreated), countKindAPI(t, e, event.WorkspaceCreated)
-		if code, _, raw := post(tok, body); code != http.StatusGone || !strings.Contains(raw, quoted(queue.CopyAgentRetired("Copier"))) {
-			t.Fatalf("%s %s: %d %s, want 410", tok, body, code, raw)
+		if code, _, raw := post(tok, body); code != http.StatusConflict || !strings.Contains(raw, quoted(queue.AgentNotForFolders("Copier"))) {
+			t.Fatalf("%s %s: %d %s, want 409", tok, body, code, raw)
 		}
 		if s, w := countKindAPI(t, e, event.SessionCreated), countKindAPI(t, e, event.WorkspaceCreated); s != sessions || w != workspaces {
 			t.Fatalf("%s %s: a refusal recorded %d sessions and %d workspaces", tok, body, s-sessions, w-workspaces)
@@ -100,7 +101,7 @@ func TestSessionFromTypedFolder(t *testing.T) {
 	at := time.Now()
 	e := newJobsEnvAt(t, func() time.Time { return at })
 	withAgents(t, e)
-	copier := saveAgent(t, e, "POST", "/api/v0/agents", `{"name":"Lead","harness":"claude","access":"subscription","mode":"direct"}`)
+	copier := saveAgent(t, e, "POST", "/api/v0/agents", packagestest.Agent(`{"name":"Lead","harness":"claude","access":"subscription","mode":"direct"}`))
 	_, machine := e.folderRef(t, t.TempDir())
 	end := func(status, result string) {
 		t.Helper()
@@ -147,8 +148,8 @@ func TestSessionFromTypedFolder(t *testing.T) {
 	// An agent saved in Copy mode is refused before its folder is checked:
 	// no check is queued, and its key is not used.
 	saved := saveCopyAgent(t, e, `{"name":"Copier","harness":"claude","access":"subscription","mode":"copy"}`)
-	if code, _, raw := folderSession(t, e, fmt.Sprintf(`{"agent":%q,"folder":"~/code","machine":%q,"idempotency_key":"t3"}`, saved.ID, machine)); code != http.StatusGone {
-		t.Fatalf("a Copy agent on a typed folder: %d %s, want 410", code, raw)
+	if code, _, raw := folderSession(t, e, fmt.Sprintf(`{"agent":%q,"folder":"~/code","machine":%q,"idempotency_key":"t3"}`, saved.ID, machine)); code != http.StatusConflict {
+		t.Fatalf("a Copy agent on a typed folder: %d %s, want 409", code, raw)
 	}
 	if _, err := e.q.ByKey(queue.DefaultTeam, queue.FolderKeyPrefix+"session.t3"); !errors.Is(err, queue.ErrNotFound) {
 		t.Fatalf("the refused session queued a folder check: %v", err)
@@ -167,7 +168,7 @@ func TestSessionFromFolderConcurrentKey(t *testing.T) {
 	t.Parallel()
 	e := newJobsEnv(t)
 	withAgents(t, e)
-	copier := saveAgent(t, e, "POST", "/api/v0/agents", `{"name":"Lead","harness":"claude","access":"subscription","mode":"direct"}`)
+	copier := saveAgent(t, e, "POST", "/api/v0/agents", packagestest.Agent(`{"name":"Lead","harness":"claude","access":"subscription","mode":"direct"}`))
 	ref, machine := e.folderRef(t, t.TempDir())
 	body := fmt.Sprintf(`{"agent":%q,"folder_ref":%q,"machine":%q,"idempotency_key":"same"}`, copier.ID, ref, machine)
 	sessions, workspaces := countKindAPI(t, e, event.SessionCreated), countKindAPI(t, e, event.WorkspaceCreated)

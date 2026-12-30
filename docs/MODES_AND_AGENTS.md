@@ -52,12 +52,12 @@ that work, the asker does one of three things:
 
 ## On a folder of yours
 
-An agent works in the folder itself, and its edits land there at once. It runs
-in the box, a wall round that folder, unless the agent asks for none: see
-[The box](#the-box).
+An agent works in the folder itself, and its edits land there at once. A new
+agent runs as you there, with no wall. One saved before 0.7.8 may still have the
+box, a wall round that folder: see [The box](#the-box).
 
-`POST /api/v0/agents` takes a `mode`, and `direct` is the one there is. It is
-required, unless a package gives it. It is set when the agent is made and never
+An agent's `mode` is `direct`, the one there is. Its package gives it, or you
+send it with `POST /api/v0/agents`. It is set when the agent is made and never
 changed.
 
 What the agent may do in AgentBus is up to the lines on its key. Each agent has
@@ -69,15 +69,17 @@ whatever its key allows. To let it do less, narrow its key: send `policy` with
 /api/v0/keys` lists each agent's key by `agent`. For example,
 `{"forbid": [{"action": "permissions", "except": ["box"]}]}` keeps it from all of
 the above. The change holds from its next turn. Leave `except` out and it may not
-run without a wall either: if it asks for none, its turns then end failed.
+run without the box either: the turns of an agent that has none then end failed.
+The reply to the change says whose, and what to add.
 
 A command has no mode. To run one in a folder, make a workspace of mode `direct`
 on it and run the command in a session there. Or send no folder: it runs in a
 scratch.
 
 No tool call waits for you, and AgentBus reads no command to allow or refuse it.
-The box limits what a turn's commands can write. The lines on an agent's key
-limit what it does in AgentBus and with your integrations.
+The lines on an agent's key limit what it does in AgentBus and with your
+integrations. For an agent that still has it, the box limits what its commands
+can write.
 
 ## Copies from before 0.7.7
 
@@ -88,34 +90,86 @@ Copy is gone. AgentBus makes no copy of a folder, and runs nothing in an old one
   holds. After the upgrade AgentBus can do neither.
 - **A session that worked in a copy takes no more turns.** Start a new one. What
   was applied or discarded is in its events.
-- **An agent saved in Copy mode is refused on a folder,** with 410. It still
+- **An agent saved in Copy mode is refused on a folder,** with 409. It still
   works with no folder. Make a new agent from **Packages** for work on a folder.
 - **The old copies stay on disk,** in
   `~/.local/share/agentbus-runner/work/copies` on each machine (or `work/copies`
-  in your `AGENTBUS_RUNNER_HOME`). AgentBus does not show, change or remove them.
-  Once you need nothing in them, you can delete that folder yourself.
+  in your `AGENTBUS_RUNNER_HOME`). They are plain folders of yours: one may hold
+  work you never applied. AgentBus removes none of them, and changes one only when
+  you start a session on it. A folder inside one can show in the folder list, as
+  any folder you used lately. Once you need nothing in them, you can delete that
+  folder yourself.
 
 ## Agents from packages
 
-An agent can start from a package: a ready-made agent with a name and a role.
+A new agent is always made from a package: a ready-made agent with a name and a role.
 `claude`, `codex`, `agy` and `opencode` are general ones, with no role. A tool's name alone runs
-nothing: add its package first, or save an agent of your own. A command is no agent: it is a
+nothing: make an agent from its package first. A command is no agent: it is a
 turn with no model (`command` on `POST /api/v0/turns`), there on every install.
 `GET /api/v0/packages?kind=agent` lists them, and
 `POST /api/v0/agents {"from": {"package": "reviewer"}, "with": {"harness": "codex"}}` makes one.
-Fields you send win over the package's. The package grants nothing: only who may make an agent
+Fields you send win over the package's, such as `name`, `description`, `model` and `access`. The
+one you cannot change is `harness`: another tool is another package, or an input of the package
+where it has one, as above. The package grants nothing: only who may make an agent
 may make one from a package. A package can list the policy lines its role needs, under
 `needs.policy`. The list shows them before you make the agent, and the agent's key gets them. Your
 own key must hold each `allow` line. Send `policy` to use your own lines in place of the package's. A newer
 package changes no key of an agent you already have.
 
-A package can also say what a runner's machine must have, such as `codex`, and how to install it,
-under `needs.runner`. The list shows whether each is there now. You can make the agent before it is:
-the agent then shows `ready: false`, with the package's own words in `why`. Beside its `how`, a need
-can have a `short` line for a screen and the `url` of the page where a person meets it. A name no
-runner can report yet, such as `browseros`, always shows as missing. A harness the agent does not
-run on is not counted. AgentBus installs nothing. A turn on a machine without the agent's program
-ends failed, and says how to install it.
+**An agent of your own is a package too.** Send its text in `file`, in place of `from`:
+
+```json
+{"file": "package: porter\nkind: agent\nversion: 1\ntitle: Porter\ndescription: Ports code to Go.\nneeds:\n  runner:\n    - {name: claude, how: Install Claude Code.}\nspec:\n  name: Porter\n  description: Ports code to Go.\n  harness: claude\n  access: subscription\n  mode: direct\n"}
+```
+
+It is YAML or JSON, at most 64 KiB, and `POST /api/v0/packages/check` checks one without making
+anything. The file is used as a listed package is, and gives nothing more. AgentBus does not keep it
+as a package. The agent's `from` says `"source": "file"`, so one from a file named `claude` is not
+taken for one from the Claude package. List the tool itself under `needs.runner`, as here: a turn is
+then refused or waits when no machine has it.
+
+A package can also say what a machine must have, under `needs.runner`:
+
+```yaml
+needs:
+  runner:
+    - {os: linux, short: Use a Linux machine, how: This agent runs on Linux only.}
+    - name: claude
+      version: ">=2.1.300 <3"
+      short: Install Claude Code
+      how: curl -fsSL https://claude.ai/install.sh | bash
+      platforms:
+        darwin: {how: brew upgrade --cask claude-code}
+```
+
+An entry is a tool by its `name`, or an operating system (`os`: `linux`,
+`darwin` for macOS, or `windows`). A `version` is one or more of `>=`, `>`,
+`<=`, `<` and `=` with a version, joined by spaces; all of them must hold.
+`how` says how a person gets it, `short` says it in a few words, and `url` is
+the page for it. `platforms` gives other words for one system.
+
+An agent keeps the needs its package had when you made it, in `from.needs`. Its
+turns run only on a machine that has all of them. The agent's own harness is
+always one of them, and a harness it does not run on is not counted. A machine
+has a tool when its runner found it, or when a label on the machine names it,
+such as `browseros@1.2` (`PUT /api/v0/runners/{id}/labels/{label}`). The
+version found or the version of a label will do, whichever is in the range. So
+a tool that updates itself is not held to an old label, and a wrong label fails
+only when the turn uses the tool. AgentBus installs nothing.
+
+When you ask for a turn that no machine can run, it is refused at once, and the
+answer says what is missing and how to get it. When a machine has it but is
+offline, the turn waits, and its `wait_why` says so. It also waits when the
+machine loses the tool after you asked. Needs never end a turn.
+
+The package list shows whether each need is met now, and `runner_why` says what
+no one machine has. You can make the agent before anything is there: it shows
+`ready: false`, and `why` says how to get it. An agent whose package lists no
+needs has none. Agents made before 0.7.8, with a package or without, have none
+either and work as before: their turns run where they did, and `needs_note` says
+when the package has come to need more. Make such an agent again from the
+package to have its needs. A turn of an agent with no needs,
+on a machine without the agent's program, ends failed and says how to install it.
 
 An agent's description is its role, up to 16 KiB. A Claude Code or
 Codex turn is told the whole role. OpenCode and Antigravity turns get no instructions (see Known
@@ -123,9 +177,19 @@ limits below), so they do not get the role either.
 
 ## The box
 
-Every turn runs in the box: a wall AgentBus builds around it. An agent may ask for none, with
-`"box": "none"` in `POST /api/v0/agents` or `PUT /api/v0/agents/{id}`. `"box": ""` takes the ask
-back.
+**The box goes in 0.7.9.** It is a wall AgentBus builds around a turn. From then
+on every agent runs without it. What limits an agent is the machine it runs on,
+and what its key may do on control. Work you do not trust belongs on a machine
+that holds none of your keys.
+
+**In 0.7.8, a new agent has none:** its `box` is `none`. An agent saved before
+keeps what it has, and an edit that says nothing of `box` changes nothing. To
+take the box off one, send `"box": "none"` in `PUT /api/v0/agents/{id}`. A new
+agent has the box in three cases, and `warnings` in the reply says why:
+
+- you send `"box": ""`;
+- its key does not allow running without it;
+- a turn that runs in the box makes it.
 
 | | In the box | With `box: none` |
 |---|---|---|
@@ -146,6 +210,8 @@ back.
 - **One scratch always has the box.** `box: none` holds in your folder and in a
   session with no folder. In a scratch asked for with `scratch` `own` whose
   first agent ran in the box, such an agent is refused.
+- **Out of the box.** An agent in the box whose key may make or change agents can
+  still leave it: it makes one with `"box": "none"` and asks it.
 - **What an agent hands on.** A command (`run_command`) runs in its caller's box
   and with its caller's key: in the box when the turn that asked is in it, and
   never able to do what that turn could not. An agent runs as it is saved,
@@ -179,14 +245,28 @@ does in your terminal.
 
 **In the box each tool's own checks are off.** AgentBus turns off Claude Code's,
 Codex's, OpenCode's and Antigravity's own permission checks, and Claude Code's
-and Codex's own sandbox: the wall is the limit. With no box, no tool asks before
-a command either. Codex then keeps its own sandbox, which lets it write your
-folder and temp folders only. On every turn each tool's own subagents are off
-where the tool allows it (the table under What each agent gets); an agent asks
-another with `ask_agent`.
+and Codex's own sandbox: the wall is the limit.
 
-**What the box needs.** A runner needs srt for every turn in the box. The
-release tarball and Homebrew ship AgentBus's own tools, pinned, in
+**With no box, a new agent's are off too.** It can edit any file your user
+account can, with its edit tools and its commands. Four kinds of turn keep their
+tool's own limits:
+
+- of an agent saved before 0.7.8, until 0.7.9;
+- of a new agent made with `home: person`;
+- in a folder that holds AgentBus's own data folder;
+- of Claude Code, on a machine whose runner runs as root: it refuses to start
+  there without them.
+
+With those limits, Codex runs in its own sandbox. It can write your folder and
+temp folders only, or nothing in a folder that holds AgentBus's data, and it
+cannot use `run_command`. The other tools' own edit tools stay in the folder, but
+not the commands they run. No tool asks before a command.
+
+On every turn each tool's own subagents are off where the tool allows it (the
+table under What each agent gets); an agent asks another with `ask_agent`.
+
+**What the box needs.** A runner needs srt for every turn in the box, and for no
+other. The release tarball and Homebrew ship AgentBus's own tools, pinned, in
 `libexec/agentbus-tools` beside `agentbus`: srt, the Node.js it runs on, and on
 Linux bwrap, socat and ripgrep. You install none of them. On Linux they need
 glibc, so on musl (Alpine) turns in the box do not run. No git is among them: an
@@ -238,7 +318,7 @@ guide says what each one means.
 | Can ask other agents, run_command | yes | yes | yes | yes | no |
 | Can be the reviewer (asked with ask_agent) | yes | yes | yes | yes | no: it has no model to read a turn |
 | Turned off by AgentBus | its own subagents and agent messaging: it asks with `ask_agent` | its own subagents, ChatGPT apps and plugins | its own subagents | nothing: it cannot turn off its own subagents | none |
-| Known limits | its Chrome browser does not run, since it needs the tool's own sign-in | does not run in the box in a folder that holds AgentBus's own data folder | gets no instructions, only AgentBus's tools; below a git repository's root it runs without edits, since OpenCode would edit the whole repository | gets no instructions, only AgentBus's tools; it cannot turn off its own subagents | runs one command line; an agent starts one with run_command, you with a "!" line |
+| Known limits | its Chrome browser does not run, since it needs the tool's own sign-in | does not run in the box in a folder that holds AgentBus's own data folder | gets no instructions, only AgentBus's tools; with its own limits on, it runs without edits below a git repository's root, since OpenCode would edit the whole repository | gets no instructions, only AgentBus's tools; it cannot turn off its own subagents | runs one command line; an agent starts one with run_command, you with a "!" line |
 
 ## Logins and keys
 
@@ -250,9 +330,22 @@ ends with a sentence that says how to log in. The rest of your setup comes along
 runs in your real home: `CLAUDE.md`, hooks, plugins, skills, and logins such as `gh`, `aws`,
 `ssh` and `gitconfig`.
 
-An agent made with `home: agent`, on a subscription, runs on a login of its own on each machine. It
+From 0.7.8 a new agent gets a home of its own unless it is made with `home: person`. Its
+home holds nothing of yours: only what the agent writes there and its memory files, the `.md` files
+of its package's or its own `memory`. Each file is given once to its home on each machine, and
+again only in a home made anew or for another tool when you change its harness. From then on it is the agent's: AgentBus never overwrites it, writes it again or removes it. What the agent must
+always be told goes in its `description`, which every turn gets. A Claude Code agent loads no MCP
+server from the folder's `.mcp.json`, only AgentBus's tools. Codex and Antigravity still load what
+the folder's own files name. To give an agent a server, add an integration. The folder's own `CLAUDE.md`, `AGENTS.md` and `.claude` files
+still load. The agent's `login` says which login its turns use. A Claude Code agent on a
+subscription has `login: machine`: its turns use the login already on the machine that runs them,
+the one `claude auth login` made there, with its settings and sessions in its own home. There is
+no line to run for it. An agent on a key has `login: none` and never uses a login of the machine's.
+
+A Codex or Antigravity agent with `home: agent` (`login: home`), and a Claude Code one saved
+before 0.7.8 (no `login`), on a subscription, runs on a login of its own on each machine. It
 never uses yours. Until its home on a machine is signed in, its turns there end with a sentence that
-names the machine and the line that signs it in. The first turn there makes the home and ends so. `GET /api/v0/runners`
+names the machine and says where to copy its login line: the agent's page, or `GET /api/v0/runners`. The first turn there makes the home and ends so. `GET /api/v0/runners`
 lists each agent home on each machine under `logins`: its path, whether it is signed in, and
 `line`, the tool's own sign-in line for that home. Run that line on the machine, as you, such as:
 
@@ -267,15 +360,15 @@ they run without, and each `NAME=value` is one they get, so the sign-in keeps th
 turns look: Antigravity stores its login another way when
 it sees an SSH session. The tool keeps the login there and renews it itself, but for one case: on a Mac, Claude Code
 cannot save a renewed login from inside the box. After about 8 hours its turns fail, and you sign the
-home in again by hand, with the line the turn shows (until 0.7.8). AgentBus never reads, copies or renews it. The
+home in again by hand, with the line on the agent's page (until 0.7.9, when the box goes). AgentBus never reads, copies or renews it. The
 agent's turns on that machine then use it, and no key or token set in the runner's environment or
 in a settings file. A machine reports a new sign-in within about a minute: a turn sent before that
-may still end with the line, so send it again. The agent's home never holds anything of your login,
+may still end so, so send it again. The agent's home never holds anything of your login,
 so signing it in never touches yours. A link to a login in its home is removed.
 
-If the tool later reads that login signed out, the agent's turn ends and names the line to sign it
-in again. A login stays on the machine where it was signed in. A turn that names no machine can go
-to a machine where the home is not signed in, and then ends with that machine's line: sign the home
+If the tool later reads that login signed out, the agent's turn ends and says where to copy the
+login line. A login stays on the machine where it was signed in. A turn that names no machine can go
+to a machine where the home is not signed in, and then ends naming that machine: sign the home
 in there too, or name the machine. `home` cannot be changed later: to use your own login, create
 another agent with `home: person` and start a new session with it.
 
@@ -326,7 +419,8 @@ Scripts and tools call the API with an API key. The first `agentbus up` shows yo
 on the terminal. It is also in the file `token` in the data folder (`$AGENTBUS_HOME`, by default
 `~/.local/share/agentbus`) until you remove it. Keep keys where you like: a password manager, the
 Keychain, an environment variable. Make one key per tool with `POST /api/v0/keys`, and revoke any
-key, the last one too, with `DELETE /api/v0/keys/{id}`. Anyone with a key controls your agents, so
+key, the last one too, with `DELETE /api/v0/keys/{id}`. If a key's secret leaks, replace it with
+`POST /api/v0/keys/{id}/secret`: the key and all it made go on. Anyone with a key controls your agents, so
 keep keys to yourself. SECURITY.md says how to move the first key out of the data folder.
 
 Your first key is the root key. It holds everything. Every other key is made from a key and starts

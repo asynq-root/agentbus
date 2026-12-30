@@ -82,6 +82,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -90,11 +91,13 @@ import (
 	"github.com/staysup/agentbus/agents"
 	"github.com/staysup/agentbus/tokenshape"
 
+	"github.com/staysup/agentbus/clock"
 	"github.com/staysup/agentbus/cost"
 	"github.com/staysup/agentbus/credentials"
 	"github.com/staysup/agentbus/event"
 	"github.com/staysup/agentbus/gateway"
 	"github.com/staysup/agentbus/harness"
+	"github.com/staysup/agentbus/ids"
 	"github.com/staysup/agentbus/packages"
 	"github.com/staysup/agentbus/queue"
 	"github.com/staysup/agentbus/redact"
@@ -111,6 +114,16 @@ const (
 	Heartbeat = 2 * time.Second
 	// MaxWait bounds a take's long poll.
 	MaxWait = 30 * time.Second
+	// BodyWait bounds how long a runner's large call takes to arrive (whole).
+	// It is longer than a runner waits for its largest (runner, callLimit):
+	// its own limit on a call, 45 s, and 256 s for 2 MiB at its body rate.
+	// A call larger than MaxBody, a local call's answer, gets more by its
+	// size (arrives).
+	BodyWait = 6 * time.Minute
+	// BodyRate is the slowest rate a large call may arrive at, in bytes a
+	// second, and the rate the runner gives its own calls time by: about what
+	// each of eight turns at once has of a 0.5 Mbit/s uplink.
+	BodyRate = 8 << 10
 	// MaxBody bounds a request body. A prompt can be 256 KiB.
 	MaxBody = 2 << 20
 	// MaxCapacity bounds the capacity an older runner sends, which control
@@ -262,12 +275,23 @@ const (
 // of a person's folder (Copy is retired, runner's isolate). One of 24 still makes
 // one, such as for the turn after a close, which control hands over as any turn of
 // a workspace, so control takes no runner before 25. 26: a runner starts nothing
-// in a copy, and changes and removes none (runner's refuseCopy). One of 25 runs a
+// in a copy, and changes and removes none. One of 25 runs a
 // turn an older control queued for a copy, and at its start, on a tight disk and
 // at a session's archive removes of a copy what it takes for finished, so control
 // takes no runner before 26 (MinProtocol). Control has no blob store since: a
 // runner sends no blob, and a turn's finish names no change. No release spoke 23 to 25.
-const ProtocolVersion = 26
+// 27: a turn's job may name its agent's login (queue.Spec.AgentLogin), for an
+// agent made from 0.7.8 on, and its attempt the agent's memory files
+// (TurnAgent.Memory): the runner builds the agent's home from them, with
+// nothing of the person's in it. A runner of 26 reads neither and would run
+// such a turn as an agent saved before, so control ends such a turn on it
+// failed, saying to update AgentBus there (OlderBuilds), and still gives it
+// every other job (MinProtocol stays 26). And control refuses, as an attempt
+// starts, a job it would not make now, such as one an earlier release queued for a
+// copy (queue's turnRefusal, in Start), so a runner of 27 has no such check of its
+// own. A control of 26 has none at the start, so it must hand a runner of 27
+// nothing: it would run that job in the person's folder.
+const ProtocolVersion = 27
 
 // MinProtocol is the oldest runner protocol control gives work. An older runner is
 // refused at its take and its sign-in, and its row says to update AgentBus there
@@ -287,7 +311,7 @@ type Config struct {
 	// control first). Empty is not told, and the runner skips the check.
 	Version string
 	// Lease and Heartbeat override the defaults, for tests. Zero keeps them.
-	Lease, Heartbeat, MaxWait time.Duration
+	Lease, Heartbeat, MaxWait, BodyWait time.Duration
 	// ProbeEvery is the probe interval control gives each runner, which its
 	// report's age is read in (queue.StaleAfter). Zero is
 	// harness.ProbeEvery; a test sets less.
@@ -372,6 +396,9 @@ func New(cfg Config) (*Server, error) {
 	if cfg.MaxWait == 0 {
 		cfg.MaxWait = MaxWait
 	}
+	if cfg.BodyWait == 0 {
+		cfg.BodyWait = BodyWait
+	}
 	if cfg.ProbeEvery == 0 {
 		cfg.ProbeEvery = harness.ProbeEvery
 	}
@@ -398,6 +425,12 @@ func New(cfg Config) (*Server, error) {
 		// Whether AgentBus made a session is in control's record alone: the
 		// queue reads it there for every turn job it makes in a session.
 		cfg.Queue.ReadMadeWith(rec.Made)
+		// So is what a workspace is: the queue asks it as a turn is made, and as it
+		// starts.
+		cfg.Queue.ReadPlaceWith(func(ws ids.WorkspaceID) (bool, error) {
+			w, found, err := rec.Workspace(ws)
+			return !found || w.Mode == store.ModeDirect, err
+		})
 		// A turn asked for in an archived session brings it back
 		// (lifecycle.go).
 		if lr, ok := rec.(LifecycleRecord); ok {
@@ -420,18 +453,18 @@ func New(cfg Config) (*Server, error) {
 	s.mux.HandleFunc("POST /api/v0/runner/attempts/{id}/start", s.runner(s.start))
 	s.mux.HandleFunc("POST /api/v0/runner/attempts/{id}/heartbeat", s.runner(s.heartbeat))
 	s.mux.HandleFunc("POST /api/v0/runner/attempts/{id}/events", s.runner(s.events))
-	s.mux.HandleFunc("POST /api/v0/runner/attempts/{id}/finish", s.runner(s.finish))
+	s.mux.HandleFunc("POST /api/v0/runner/attempts/{id}/finish", s.runner(s.whole(s.finish)))
 	s.mux.HandleFunc("POST /api/v0/runner/attempts/{id}/notes/claim", s.runner(s.claimNotes))
 	s.mux.HandleFunc("GET /api/v0/runner/attempts/{id}/calls/{call}", s.runner(s.readLocalCall))
-	s.mux.HandleFunc("POST /api/v0/runner/attempts/{id}/calls/{call}", s.runner(s.answerLocalCall))
-	s.mux.HandleFunc("POST /api/v0/runner/attempts/{id}/record", s.runner(s.record))
+	s.mux.HandleFunc("POST /api/v0/runner/attempts/{id}/calls/{call}", s.runner(s.whole(s.answerLocalCall)))
+	s.mux.HandleFunc("POST /api/v0/runner/attempts/{id}/record", s.runner(s.whole(s.record)))
 	s.mux.HandleFunc("POST /api/v0/runner/attempts/{id}/read", s.runner(s.read))
 	s.mux.HandleFunc("POST /api/v0/runner/record/held", s.runner(s.held))
 	if rec := cfg.Record; rec != nil {
 		// A delivery an on refused, such as one past a cap, is the record's
 		// too, so the person sees why a result never came.
 		cfg.Queue.ReportRefusedWith(func(on, session string, work queue.Job, why string) {
-			e := event.Event{ID: "dr_" + on + "_" + work.Turn, Kind: event.DeliveryRefused, Time: time.Now().UTC(),
+			e := event.Event{ID: "dr_" + on + "_" + work.Turn, Kind: event.DeliveryRefused, Time: clock.Now().UTC(),
 				Session: session, Error: why, Origin: &event.Origin{Kind: event.OriginResult, Session: queue.ResultSession(work), Turn: work.Turn}}
 			if _, err := rec.AppendOnce(e); err != nil && s.Logf != nil {
 				s.Logf("store.error what=%s", event.DeliveryRefused)
@@ -518,6 +551,35 @@ func (s *Server) runner(h func(http.ResponseWriter, *http.Request, queue.Runner)
 		if err != nil {
 			s.internal(w)
 			return
+		}
+		h(w, r, rn)
+	}
+}
+
+// arrives is how long a call of size bytes (-1 when it does not say) has to
+// arrive: wait, and past MaxBody the time the rest needs at BodyRate.
+func arrives(wait time.Duration, size int64) time.Duration {
+	if more := min(size, MaxLocalAnswer) - MaxBody; more > 0 {
+		wait += time.Duration(more) * time.Second / BodyRate
+	}
+	return wait
+}
+
+// whole hands h a call that may be large once all of it is here. A slow link
+// needs minutes for the largest, past the few seconds the door gives every
+// body (package api), so a runner, past its token check, gets BodyWait or more (arrives). A call
+// cut off before its end is answered 408: it was never read whole, so nothing
+// is decided, and the runner sends it again (runner, callLimit).
+func (s *Server) whole(h func(http.ResponseWriter, *http.Request, queue.Runner)) func(http.ResponseWriter, *http.Request, queue.Runner) {
+	return func(w http.ResponseWriter, r *http.Request, rn queue.Runner) {
+		_ = http.NewResponseController(w).SetReadDeadline(clock.Now().Add(arrives(s.cfg.BodyWait, r.ContentLength)))
+		b, err := io.ReadAll(r.Body)
+		if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, io.ErrUnexpectedEOF) {
+			fail(w, http.StatusRequestTimeout, "the call did not arrive whole: send it again")
+			return
+		}
+		if err == nil {
+			r.Body = io.NopCloser(bytes.NewReader(b))
 		}
 		h(w, r, rn)
 	}
@@ -1070,7 +1132,7 @@ func (s *Server) reported(rn queue.Runner) {
 	if s.cfg.Record == nil || rn.MachineID() == "" {
 		return
 	}
-	if _, err := s.cfg.Record.AppendOnce(event.Event{ID: queue.NewID("evt_"), Kind: event.RunnerReported, Time: time.Now().UTC(), Runner: rn.MachineID()}); err != nil && s.Logf != nil {
+	if _, err := s.cfg.Record.AppendOnce(event.Event{ID: queue.NewID("evt_"), Kind: event.RunnerReported, Time: clock.Now().UTC(), Runner: rn.MachineID()}); err != nil && s.Logf != nil {
 		s.Logf("store.error what=%s", event.RunnerReported)
 	}
 }
@@ -1092,9 +1154,30 @@ type TakeRequest struct {
 	Lane queue.Lane `json:"lane"`
 }
 
-// protocolWhy refuses a runner of another protocol version.
-var protocolWhy = "this runner speaks another runner protocol than control (" + strconv.Itoa(ProtocolVersion) +
-	"): run the same agentbus release on both"
+// protocolWhy refuses a runner of another protocol version. A newer runner
+// reads the protocol out of it (ControlProtocol), so its words never change:
+// they are the same in every release since 0.6.0.
+var protocolWhy = protocolBefore + strconv.Itoa(ProtocolVersion) + protocolAfter
+
+const (
+	protocolBefore = "this runner speaks another runner protocol than control ("
+	protocolAfter  = "): run the same agentbus release on both"
+)
+
+// ControlProtocol is the runner protocol control speaks, read from why, the
+// error it refused a call with. ok is false when that is no refusal of the
+// caller's protocol.
+func ControlProtocol(why string) (protocol int, ok bool) {
+	n, ok := strings.CutPrefix(why, protocolBefore)
+	if !ok {
+		return 0, false
+	}
+	if n, ok = strings.CutSuffix(n, protocolAfter); !ok {
+		return 0, false
+	}
+	p, err := strconv.Atoi(n)
+	return p, err == nil && p > 0
+}
 
 // TakenWork is the answer to a take that found work: a job, its attempt and
 // how long its lease lasts.
@@ -1242,6 +1325,11 @@ type TurnAgent struct {
 	// refusal on a machine without the program says it (run.Request.Install).
 	// Empty: the package says none, and the runner has the harness's own hint.
 	Install string `json:"install,omitempty"`
+	// Memory are the agent's memory files (agents.Agent.Memory), path to
+	// text, which a runner writes into the home of an agent made from
+	// 0.7.8 on (run.Request.Memory). Read at every start, so an edit
+	// reaches the next turn.
+	Memory map[string]string `json:"memory,omitempty" doc:"The agent's memory files, path to text, for an agent made from 0.7.8 on: the runner writes them into the agent's home under the tool's config folder, each once, and never over a file that is there. Absent: none."`
 }
 
 // RulesRefusal is a setting control cannot use, so a turn cannot start: where
@@ -1304,6 +1392,9 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request, rn queue.Runner) 
 			// older control made and this start sent again.
 			st.Signin = OlderLends(rn.Name)
 		}
+		if j.Kind == queue.KindTurn && j.Spec.AgentLogin != "" && b.Protocol < BuildsHomes {
+			st.Signin = OlderBuilds(rn.Name)
+		}
 		if j.Kind == queue.KindTurn {
 			rules, err := s.turnRules(rn.ID, a)
 			var se *settings.Error
@@ -1327,8 +1418,10 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request, rn queue.Runner) 
 				}
 				if j.Spec.AgentID != "" {
 					if ag, err := s.cfg.Agents.Get(j.Spec.AgentID); err == nil {
-						st.Agent = &TurnAgent{Name: ag.Name, Description: ag.Description}
-						if ag.From != nil {
+						st.Agent = &TurnAgent{Name: ag.Name, Description: ag.Description, Memory: ag.Memory}
+						// The record keeps these words for all who read the turn, so
+						// those of a person's own file are not among them.
+						if ag.From != nil && ag.From.Source != packages.SourceFile {
 							p, _ := s.cfg.Packages.Get(packages.KindAgent, ag.From.Package)
 							st.Agent.Install = p.HowOnRunner(j.Spec.Harness)
 						}
@@ -1545,7 +1638,7 @@ func checkLabels(labels []string) string {
 	}
 	for _, l := range labels {
 		if !queue.LabelOK(l) {
-			return "each label is 1 to 64 of A-Z, a-z, 0-9 and . _ : -, starting with a letter or digit"
+			return "each label is a name, 1 to 64 of A-Z, a-z, 0-9 and . _ : -, starting with a letter or digit, optionally followed by @ and a version, 1 to 64 of A-Z, a-z, 0-9 and . + -, starting with a letter or digit, such as claude@2.1.358"
 		}
 	}
 	return ""

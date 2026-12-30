@@ -25,6 +25,7 @@ import (
 	"github.com/staysup/agentbus/event"
 	"github.com/staysup/agentbus/ids"
 	"github.com/staysup/agentbus/integration"
+	"github.com/staysup/agentbus/packages/packagestest"
 	"github.com/staysup/agentbus/policy"
 	"github.com/staysup/agentbus/queue"
 	"github.com/staysup/agentbus/run"
@@ -741,7 +742,7 @@ func TestARunningTurnOutlivesItsKeys(t *testing.T) {
 	t.Parallel()
 	e := newJobsEnv(t)
 	withAgents(t, e)
-	ag := saveAgent(t, e, "POST", "/api/v0/agents", `{"name":"Worker","harness":"claude","access":"subscription","mode":"direct","box":"none"}`)
+	ag := saveAgent(t, e, "POST", "/api/v0/agents", packagestest.Agent(`{"name":"Worker","harness":"claude","access":"subscription","mode":"direct","box":"none"}`))
 	k := makeKeyAs(t, e, token, "asks")
 	sid := e.newSession(t, t.TempDir(), false)
 	j, err := e.q.JobByTurn(queue.DefaultTeam, startTurnAs(t, e, k.Key, sid, ag.ID))
@@ -795,7 +796,7 @@ func TestARunningTurnOutlivesItsKeys(t *testing.T) {
 	ask("after its agent was removed", "To go on, start a new session")
 	for path, body := range map[string]string{
 		"/api/v0/keys":   `{"name":"too late"}`,
-		"/api/v0/agents": `{"name":"Too late","harness":"claude","access":"subscription","mode":"direct"}`,
+		"/api/v0/agents": packagestest.Agent(`{"name":"Too late","harness":"claude","access":"subscription","mode":"direct"}`),
 	} {
 		if code, raw := with(t, e, "tok_turn", "POST", path, body); code != http.StatusForbidden {
 			t.Errorf("POST %s after its agent was removed: %d %s, want 403", path, code, raw)
@@ -816,12 +817,12 @@ func TestAnAgentHasAKeyOfItsOwn(t *testing.T) {
 	e := newJobsEnv(t)
 	withAgents(t, e)
 	maker := makeKeyAs(t, e, token, "maker")
-	code, raw := with(t, e, maker.Key, "POST", "/api/v0/agents", `{"name":"Made","harness":"claude","access":"subscription","mode":"direct","box":"none"}`)
+	code, raw := with(t, e, maker.Key, "POST", "/api/v0/agents", packagestest.Agent(`{"name":"Made","harness":"claude","access":"subscription","mode":"direct","box":"none"}`))
 	var made SavedAgent
 	if code != http.StatusCreated || json.Unmarshal([]byte(raw), &made) != nil || made.KeyID == "" {
 		t.Fatalf("make an agent: %d %s, want 201 with key_id", code, raw)
 	}
-	own := saveAgent(t, e, "POST", "/api/v0/agents", `{"name":"Own","harness":"claude","access":"subscription","mode":"direct","box":"none"}`)
+	own := saveAgent(t, e, "POST", "/api/v0/agents", packagestest.Agent(`{"name":"Own","harness":"claude","access":"subscription","mode":"direct","box":"none"}`))
 	l, raw := listKeysAs(t, e, token)
 	found := false
 	for _, k := range l.Keys {
@@ -834,7 +835,7 @@ func TestAnAgentHasAKeyOfItsOwn(t *testing.T) {
 	}
 	for path, body := range map[string]string{
 		"/api/v0/keys":   `{"name":"x","agent":"` + string(made.ID) + `"}`,
-		"/api/v0/agents": `{"name":"y","harness":"claude","access":"subscription","mode":"direct","key_id":"` + own.KeyID + `"}`,
+		"/api/v0/agents": packagestest.Agent(`{"name":"y","harness":"claude","access":"subscription","mode":"direct","key_id":"` + own.KeyID + `"}`),
 	} {
 		if code, raw := with(t, e, token, "POST", path, body); code/100 == 2 && strings.Contains(raw, own.KeyID) {
 			t.Errorf("POST %s took a key for an agent: %d %s", path, code, raw)
@@ -1430,6 +1431,9 @@ func TestEveryWriteRouteRefusesRevokedKeyAtHandlerEntry(t *testing.T) {
 			if rt.op == "updateKey" { // a key changes itself, or one below it
 				path = "/api/v0/keys/" + live.ID
 			}
+			if rt.op == "replaceKeySecret" { // the same
+				path = "/api/v0/keys/" + live.ID + "/secret"
+			}
 			if rt.op == "revokeKey" { // the same
 				path = "/api/v0/keys/" + makeKeyAs(t, e, live.Key, "below-"+rt.op).ID
 			}
@@ -1604,6 +1608,9 @@ func newWriteRoutes(t *testing.T) writeRoutes {
 			Folders:   []queue.FolderInfo{{Ref: ref, Name: "repo"}},
 		})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.q.SetLabelBy(queue.DefaultTeam, onlineRunner.MachineID(), "seeded", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1790,7 +1797,7 @@ func newWriteRoutes(t *testing.T) writeRoutes {
 		"POST /api/v0/sessions":                           {path: "/api/v0/sessions", body: `{"workspace":"` + wsBase + `","agent":"` + string(agRun.ID) + `"}`},
 		"DELETE /api/v0/sessions/{id}/messages/{message}": {path: "/api/v0/sessions/" + sMsg + "/messages/" + string(msgPending.Links.Message)},
 		"PATCH /api/v0/sessions/{id}":                     {path: "/api/v0/sessions/" + sMain, body: `{"title":"renamed"}`},
-		"POST /api/v0/agents":                             {path: "/api/v0/agents", body: `{"name":"Created Agent","harness":"claude","access":"subscription","mode":"direct"}`},
+		"POST /api/v0/agents":                             {path: "/api/v0/agents", body: packagestest.Agent(`{"name":"Created Agent","harness":"claude","access":"subscription","mode":"direct"}`)},
 		"PUT /api/v0/agents/{id}":                         {path: "/api/v0/agents/" + string(agEdit.ID), body: `{"name":"Edited Agent","harness":"claude","access":"subscription","mode":"direct"}`},
 		"DELETE /api/v0/agents/{id}":                      {path: "/api/v0/agents/" + string(agDel.ID)},
 		"POST /api/v0/tools":                              {path: "/api/v0/tools", body: `{"name":"all_routes_tool","description":"list turns","inputs":{"type":"object","properties":{}},"where":"control","run":{"kind":"api","method":"GET","path":"/api/v0/turns"}}`},
@@ -1818,19 +1825,22 @@ func newWriteRoutes(t *testing.T) writeRoutes {
 				}
 			},
 		},
-		"POST /api/v0/machine-actions":              {path: "/api/v0/machine-actions", body: `{"kind":"folder.check","machine":"` + machine + `","input":{"folder":"/tmp"}}`},
-		"POST /api/v0/events":                       {path: "/api/v0/events", body: `{"kind":"x.test.route","session":"` + sMain + `","text":"ok"}`},
-		"POST /api/v0/mcp":                          {path: "/api/v0/mcp", body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"call_api","arguments":{"method":"POST","path":"/api/v0/events","body":{"kind":"x.test.mcp","session":"` + sMain + `","text":"ok"}}}}`, mcp: true},
-		"POST /api/v0/signin/codes":                 {path: "/api/v0/signin/codes"},
-		"POST /api/v0/packages/check":               {path: "/api/v0/packages/check", body: `{"package":"test_route","kind":"agent","version":1,"title":"Route","description":"Route.","spec":{"name":"Route","harness":"claude","access":"subscription","mode":"direct"}}`},
-		"POST /api/v0/keys":                         {path: "/api/v0/keys", body: `{"name":"created-live"}`},
-		"PUT /api/v0/secrets/{kind}/{name}":         {path: "/api/v0/secrets/model/anthropic", body: `{"value":"FAKE-secret-value-0123456789"}`, hdrs: map[string]string{"If-Match": "*"}},
-		"DELETE /api/v0/secrets/{kind}/{name}":      {path: "/api/v0/secrets/model/openai", hdrs: map[string]string{"If-Match": "*"}},
-		"DELETE /api/v0/keys/{id}":                  {path: "/api/v0/keys/" + spareKey.ID},
-		"DELETE /api/v0/keys/{id}/signins/{signin}": {path: "/api/v0/keys/" + signIn.Key + "/signins/" + signIn.ID},
-		"PATCH /api/v0/keys/{id}":                   {path: "/api/v0/keys/" + patchKey.ID, body: `{"version":1,"policy":{"allow":[{"action":"read"}]}}`},
-		"POST /api/v0/commands":                     {path: "/api/v0/commands", body: `{}`, retired: true},
-		"POST /api/v0/commands/{id}/stop":           {path: "/api/v0/commands/c_0123456789abcdef/stop", retired: true},
+		"PUT /api/v0/runners/{id}/labels/{label}":    {path: "/api/v0/runners/" + onlineRunner.MachineID() + "/labels/claude@2.1.358"},
+		"DELETE /api/v0/runners/{id}/labels/{label}": {path: "/api/v0/runners/" + onlineRunner.MachineID() + "/labels/seeded"},
+		"POST /api/v0/machine-actions":               {path: "/api/v0/machine-actions", body: `{"kind":"folder.check","machine":"` + machine + `","input":{"folder":"/tmp"}}`},
+		"POST /api/v0/events":                        {path: "/api/v0/events", body: `{"kind":"x.test.route","session":"` + sMain + `","text":"ok"}`},
+		"POST /api/v0/mcp":                           {path: "/api/v0/mcp", body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"call_api","arguments":{"method":"POST","path":"/api/v0/events","body":{"kind":"x.test.mcp","session":"` + sMain + `","text":"ok"}}}}`, mcp: true},
+		"POST /api/v0/signin/codes":                  {path: "/api/v0/signin/codes"},
+		"POST /api/v0/packages/check":                {path: "/api/v0/packages/check", body: `{"package":"test_route","kind":"agent","version":1,"title":"Route","description":"Route.","spec":{"name":"Route","harness":"claude","access":"subscription","mode":"direct"}}`},
+		"POST /api/v0/keys":                          {path: "/api/v0/keys", body: `{"name":"created-live"}`},
+		"PUT /api/v0/secrets/{kind}/{name}":          {path: "/api/v0/secrets/model/anthropic", body: `{"value":"FAKE-secret-value-0123456789"}`, hdrs: map[string]string{"If-Match": "*"}},
+		"DELETE /api/v0/secrets/{kind}/{name}":       {path: "/api/v0/secrets/model/openai", hdrs: map[string]string{"If-Match": "*"}},
+		"DELETE /api/v0/keys/{id}":                   {path: "/api/v0/keys/" + spareKey.ID},
+		"DELETE /api/v0/keys/{id}/signins/{signin}":  {path: "/api/v0/keys/" + signIn.Key + "/signins/" + signIn.ID},
+		"PATCH /api/v0/keys/{id}":                    {path: "/api/v0/keys/" + patchKey.ID, body: `{"version":1,"policy":{"allow":[{"action":"read"}]}}`},
+		"POST /api/v0/keys/{id}/secret":              {path: "/api/v0/keys/" + patchKey.ID + "/secret"},
+		"POST /api/v0/commands":                      {path: "/api/v0/commands", body: `{}`, retired: true},
+		"POST /api/v0/commands/{id}/stop":            {path: "/api/v0/commands/c_0123456789abcdef/stop", retired: true},
 	}
 	for _, name := range credentials.KeyNames {
 		p := "/api/v0/subscriptions/" + name + "/key"
@@ -2085,7 +2095,7 @@ func TestAnEndedTurnAddsNoIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.api.cfg.Integrations = ints
-	ag := saveAgent(t, e, "POST", "/api/v0/agents", `{"name":"Worker","harness":"claude","access":"subscription","mode":"direct","box":"none"}`)
+	ag := saveAgent(t, e, "POST", "/api/v0/agents", packagestest.Agent(`{"name":"Worker","harness":"claude","access":"subscription","mode":"direct","box":"none"}`))
 	k := makeKeyAs(t, e, token, "asks")
 	sid := e.newSession(t, t.TempDir(), false)
 	j := turnJob(t, e, startTurnAs(t, e, k.Key, sid, ag.ID))

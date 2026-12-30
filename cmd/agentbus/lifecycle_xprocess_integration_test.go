@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/staysup/agentbus/event"
+	"github.com/staysup/agentbus/packages/packagestest"
 )
 
 // The life of a session's files (jobs/lifecycle.go), with control and each
@@ -58,8 +59,8 @@ func addLifeRunner(t *testing.T, x *xproc, name string) *lifeRunner {
 // session's own home (harness.Info.WallHome), and continue by agy's own resume.
 func agyOnKey(t *testing.T, x *xproc) string {
 	t.Helper()
-	agentBody := map[string]any{"mode": "direct", "name": "agy on its key", "harness": "agy", "access": "api"}
-	code, raw := x.post("/api/v0/agents", agentBody)
+	agentBody := map[string]any{"home": "person", "mode": "direct", "name": "agy on its key", "harness": "agy", "access": "api"}
+	code, raw := x.post("/api/v0/agents", packagestest.Fields(agentBody))
 	var ag struct{ ID string }
 	if code != http.StatusCreated || json.Unmarshal(raw, &ag) != nil || ag.ID == "" {
 		t.Fatalf("the agy agent: %d %s", code, raw)
@@ -307,7 +308,6 @@ func TestXProcRemovedAgentsHomeGoesOnEachMachine(t *testing.T) {
 	for _, r := range []*lifeRunner{near, far} {
 		for _, ag := range []string{own, other} {
 			body := map[string]any{"folder": r.folder, "machine": machine[filepath.Base(r.folder)], "agent": ag, "prompt": "hi", "mode": "direct"}
-			signInHome(t, x, r.name, ag, body)
 			code, st := x.startTurnX(body)
 			if code/100 != 2 {
 				t.Fatalf("the turn on %s: %d %+v", r.name, code, st)

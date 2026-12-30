@@ -27,6 +27,7 @@ package jobs
 // start check slice 5 needs; the runner does not yet check its own probe.
 
 import (
+	"github.com/staysup/agentbus/event"
 	"github.com/staysup/agentbus/harness"
 	"github.com/staysup/agentbus/queue"
 	"github.com/staysup/agentbus/run"
@@ -70,11 +71,11 @@ func (s *Server) loginChoice(rn queue.Runner, j queue.Job) queue.LoginChoice {
 //
 // One rule for every harness: a turn of an agent whose home is its own runs
 // on the home's login or not at all, never on the person's. A home whose row
-// reads no is refused, naming the tool's own line that signs it in
-// (row.Line). Read yes or unknown, or not probed yet, the turn goes to the
+// reads no is refused, saying where the tool's own login line is (the row's
+// line). Read yes or unknown, or not probed yet, the turn goes to the
 // runner, which makes the home, and starts the tool only when the home holds
 // a login of its own (run's setUpAgentHome): else it ends the turn with the
-// same line, and its next probe reports the home.
+// same words, and its next probe reports the home.
 //
 // On the person's login, rn's row for the tool says whether it is logged in
 // there; unknown lets it start, and the tool's own error then says what
@@ -89,15 +90,18 @@ func (s *Server) loginOf(rn queue.Runner, j queue.Job) (home bool, why string) {
 		return false, ""
 	}
 	now := s.cfg.Queue.Now()
-	if sp.AgentHome == queue.HomeAgent {
+	// An agent made from 0.7.8 on with login machine runs on the machine's
+	// login, its config in its own home: as for the person's config, the
+	// machine's row says whether the tool is logged in there.
+	if sp.AgentHome == queue.HomeAgent && sp.AgentLogin != harness.AgentLoginMachine {
 		row, _ := rn.HomeLogin(sp.AgentID, sp.Harness, now)
 		switch {
 		case row.Login != harness.LoginNo:
 			return true, ""
 		case row.Own:
-			return true, run.SignedOutHome(h.Info(), rn.Name, row.Line)
+			return true, run.SignedOutHome(h.Info(), rn.Name)
 		}
-		return true, run.NotSignedInHome(h.Info(), rn.Name, row.Line)
+		return true, run.NotSignedInHome(h.Info(), rn.Name)
 	}
 	switch rn.ReadCLI(sp.Harness, now).Login {
 	case harness.LoginNo:
@@ -112,7 +116,9 @@ func (s *Server) loginOf(rn queue.Runner, j queue.Job) (home bool, why string) {
 // says the tool's vendor refuses the account logged in there: it names the
 // tool and the machine.
 func NotEligible(info harness.Info, machine string) string {
-	return info.Label + " is logged in on " + machine + " with an account it says is not eligible. Log in there with another account, or give this agent a key."
+	return event.Named(machine, run.UnnamedMachine, func(machine string) string {
+		return info.Label + " is logged in on " + machine + " with an account it says is not eligible. Log in there with another account, or give this agent a key."
+	})
 }
 
 // NotLoggedIn is the sentence a plan turn ends with when its machine's row
@@ -123,7 +129,9 @@ func NotLoggedIn(info harness.Info, machine string) string {
 	if info.LoginCommand != "" {
 		how = "Run `" + info.LoginCommand + "` there"
 	}
-	return info.Label + " isn't logged in on " + machine + ". " + how + ", or give this agent a key."
+	return event.Named(machine, run.UnnamedMachine, func(machine string) string {
+		return info.Label + " isn't logged in on " + machine + ". " + how + ", or give this agent a key."
+	})
 }
 
 // inOwnHome says j is a turn of an agent whose home is its own.
@@ -132,12 +140,28 @@ func (s *Server) inOwnHome(j queue.Job) bool {
 	return bad == "" && sp.AgentHome == queue.HomeAgent
 }
 
+// OlderBuilds is the sentence a turn of an agent made from 0.7.8 on
+// (queue.Spec.AgentLogin) ends with on a runner older than BuildsHomes,
+// which reads neither its login nor its memory files and would run it as
+// an agent saved before. Asked at every start, as OlderLends is.
+func OlderBuilds(machine string) string {
+	return event.Named(machine, run.UnnamedMachine, func(machine string) string {
+		return "The AgentBus on " + machine + " is older than control's and cannot set up this agent's own home. Update AgentBus there, then send again."
+	})
+}
+
+// BuildsHomes is the first runner protocol that builds the home of an
+// agent made from 0.7.8 on (ProtocolVersion, 27).
+const BuildsHomes = 27
+
 // OlderLends is the sentence a turn of an agent whose home is its own ends
 // with, on its tool's own login, on a runner that took it before control was
 // updated and speaks an older protocol, whose runners lent the person's login
 // to it (ProtocolVersion, 23).
 func OlderLends(machine string) string {
-	return "The AgentBus on " + machine + " is older than control's, and could run this agent on your own sign-in in place of its own. Update AgentBus there, then send again."
+	return event.Named(machine, run.UnnamedMachine, func(machine string) string {
+		return "The AgentBus on " + machine + " is older than control's, and could run this agent on your own login in place of its own. Update AgentBus there, then send again."
+	})
 }
 
 // NotOwnLogin is the sentence a plan turn ends with when its tool's own login

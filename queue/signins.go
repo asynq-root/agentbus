@@ -16,6 +16,11 @@ package queue
 // Prior art: an OAuth refresh token or a session of a GitHub account is a
 // credential of one principal, listed and revoked on its own, with no rights
 // of its own.
+//
+// The secret a key is made with is the key's other credential. The one in
+// force is on the key's own row (api_keys.key_hash). One that was replaced
+// (0.7.8, ReplaceKeySecret) is a row here that has ended, so it opens nothing
+// and a start still hides its value (KeyHashes).
 
 import (
 	"crypto/rand"
@@ -29,8 +34,9 @@ import (
 
 // signInsSchema makes the sign-ins' table. key is the key it is a credential
 // of. token_hash is the hash of its token, never the token. ended is when
-// it ended, and ended_why why: ended (asked for) or limit (one more sign-in of
-// its key, past MaxSignIns). made_actor and ended_actor are who did it, as the
+// it ended, and ended_why why: ended (asked for), limit (one more sign-in of
+// its key, past MaxSignIns), or replaced (no sign-in: the key's own secret
+// before a new one, ended as it is written here). made_actor and ended_actor are who did it, as the
 // record's by; made_due and ended_due mark an event the record is owed
 // (due.go).
 const signInsSchema = `
@@ -60,6 +66,8 @@ const MaxSignIns = 10
 const (
 	SignInEnded = "ended"
 	SignInLimit = "limit"
+	// SecretReplaced: the row is a key's own secret, which a new one replaced.
+	SecretReplaced = "replaced"
 )
 
 // SignIn is a sign-in as it is listed: never its secret or its hash.
@@ -292,6 +300,89 @@ func (q *Queue) SignInUsed(id string, now time.Time) error {
 		return fmt.Errorf("queue: note sign-in use: %w", err)
 	}
 	return nil
+}
+
+var (
+	// ErrNoSecret: the key has no secret to replace: an agent's own key, or a
+	// root nobody holds (newRootTx).
+	ErrNoSecret = errors.New("queue: the key has no secret")
+	// ErrCredentialEnded: the credential the caller asked with was replaced or
+	// ended after the door let the request in.
+	ErrCredentialEnded = errors.New("queue: the credential this was asked with has ended")
+)
+
+// replacedLabel is the label of a replaced secret's row. A release before
+// 0.7.8 that writes its due event calls it a sign-in by this name.
+const replacedLabel = "replaced API key secret"
+
+// ReplaceKeySecret gives team's key id the secret whose hash is secretHash, in
+// place of the one it has, in one transaction. The key and all that belongs to
+// it stay as they are. The old hash is kept in a row of signins that has ended,
+// and the key.secret_replaced is due on that row.
+//
+// by is who asks: the key itself or one above it (rules), nil for AgentBus
+// itself. with is the hash of the credential by asked with, "" for a caller that
+// sent none of a key's (a turn, a step of a run). It must still be in force
+// here: of two callers with the key's own secret, the second is refused
+// (ErrCredentialEnded) and gets no secret. Two who ask with a credential that a
+// replace does not end (a key above, a sign-in) both replace it, one after the
+// other, and the later secret is in force. actor is who asks, as the record's by.
+func (q *Queue) ReplaceKeySecret(team, id string, by *By, with, secretHash string, actor json.RawMessage, now time.Time) (Key, error) {
+	row, err := newSignInID()
+	if err != nil {
+		return Key{}, err
+	}
+	var out Key
+	err = q.tx(func(tx *sql.Tx) error {
+		if err := q.askerLive(tx, team, by); err != nil {
+			return err
+		}
+		if with != "" {
+			var live bool
+			if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM api_keys WHERE key_hash = ?1) OR EXISTS (SELECT 1 FROM signins WHERE token_hash = ?1 AND ended IS NULL)`, with).Scan(&live); err != nil {
+				return fmt.Errorf("queue: read credential: %w", err)
+			}
+			if !live {
+				return ErrCredentialEnded
+			}
+		}
+		var err error
+		out, err = scanKey(tx.QueryRow(`SELECT `+keyCols+` FROM api_keys WHERE team = ? AND id = ? AND revoked IS NULL AND `+isKeyRow, team, id))
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("queue: read key: %w", err)
+		}
+		if out.Chain, err = chainOf(tx, team, id); errors.Is(err, ErrTreeRevoked) {
+			return ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		if err := rules(tx, team, by, []string{id}); err != nil {
+			return err
+		}
+		res, err := tx.Exec(`INSERT INTO signins (id, team, key, label, token_hash, created, ended, ended_why, ended_actor, ended_due)
+			SELECT ?, team, id, ?, key_hash, created, ?, ?, ?, `+nextDue+` FROM api_keys WHERE team = ? AND id = ? AND key_hash IS NOT NULL`,
+			row, replacedLabel, nanos(now), SecretReplaced, string(actor), team, id)
+		if err != nil {
+			return fmt.Errorf("queue: keep the replaced secret: %w", err)
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return fmt.Errorf("queue: keep the replaced secret: %w", err)
+		} else if n == 0 {
+			return ErrNoSecret
+		}
+		if _, err := tx.Exec(`UPDATE api_keys SET key_hash = ? WHERE team = ? AND id = ?`, secretHash, team, id); err != nil {
+			return fmt.Errorf("queue: replace key secret: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return Key{}, err
+	}
+	q.tell()
+	return out, nil
 }
 
 // dueSignIn fills d's sign-in, when it was made or ended, and who did it.

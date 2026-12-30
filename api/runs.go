@@ -54,7 +54,7 @@ const badRun = "the body must be one JSON object with prompt, and with agent or 
 // POST /api/v0/sessions opens one.
 type TurnRequest struct {
 	Session string      `json:"session,omitempty" doc:"The session the turn runs in, from POST /api/v0/sessions. Its workspace is where the turn runs (the folder and the mode), and its earlier turns are the conversation this turn continues. Absent: a new session, opened by this turn on the folder it names. With none, a turn token's opens where the asking turn works, as POST /api/v0/sessions from that turn would, and an API key's in scratch. Sending session with a folder is 400."`
-	Agent   ids.AgentID `json:"agent,omitempty" doc:"A saved agent's id, from GET /api/v0/agents, or its name, ignoring case, as GET /api/v0/agents lists it: an id is used first, so an agent named like another agent's id is reached by its own id. Neither is 400, naming the agent asked for. The turn and the session record the agent's id. A session has one agent, which answers every turn in it: the session's first turn on an agent names it (400 without it), and that agent becomes the session's (event session.agent). A later turn may leave agent out, or name the session's agent; naming another is refused with 409, which names the session's agent. Each turn runs on the session's agent as it is when the turn is asked for: its harness, access and model, so editing the agent changes every one of its sessions from the next turn. A session a command opened has agent shell, and takes commands only (400 for a turn that names no agent, 409 for one that names another). A removed agent is refused with 403. An agent saved in Copy mode before 0.7.7 is refused with 410 in a session on a folder. shell is no saved agent: a turn that names it with prompt is the same as one that sends command. On the same harness as the latest turn the conversation continues by own replay, on a new model too; on another harness the turn gets the earlier turns as plain text (continuity transcript)."`
+	Agent   ids.AgentID `json:"agent,omitempty" doc:"A saved agent's id, from GET /api/v0/agents, or its name, ignoring case, as GET /api/v0/agents lists it: an id is used first, so an agent named like another agent's id is reached by its own id. Neither is 400, naming the agent asked for. The turn and the session record the agent's id. A session has one agent, which answers every turn in it: the session's first turn on an agent names it (400 without it), and that agent becomes the session's (event session.agent). A later turn may leave agent out, or name the session's agent; naming another is refused with 409, which names the session's agent. Each turn runs on the session's agent as it is when the turn is asked for: its harness, access and model, so editing the agent changes every one of its sessions from the next turn. A session a command opened has agent shell, and takes commands only (400 for a turn that names no agent, 409 for one that names another). A removed agent is refused with 403. An agent of any mode but direct, as releases before 0.7.7 saved some, is refused with 409 in a session on a folder. shell is no saved agent: a turn that names it with prompt is the same as one that sends command. On the same harness as the latest turn the conversation continues by own replay, on a new model too; on another harness the turn gets the earlier turns as plain text (continuity transcript)."`
 	Prompt  string      `json:"prompt,omitempty" doc:"Required without command. From 1 byte to 256 KiB, no NUL byte. Always passed after --."`
 	Command string      `json:"command,omitempty" doc:"In place of agent and prompt: one shell command line, run by /bin/sh -c, from 1 byte to 16 KiB, no NUL byte. The turn has no model and names no agent. It runs in the caller's own space, with the caller's key and in the caller's box: from a turn, in a new session where that turn works, once that turn has ended, and its end comes back to that turn's session; from an API key, in the session named, or with none in a new one in scratch. Sent with agent, prompt, model or a folder it is 400."`
 	Model   string      `json:"model,omitempty" doc:"Passed only as the value of --model, for this turn only. Absent: the session's agent's model, as it is when the turn is asked for; an agent with none runs on its harness's own default."`
@@ -251,7 +251,7 @@ func (a *API) run(w http.ResponseWriter, r *http.Request) {
 		// /api/v0/sessions, or the gateway/hook at the session's birth), so this
 		// is a session recorded without one. It cannot run a turn until it has a
 		// workspace, and nothing here guesses one (his rule: nothing implicit).
-		writeError(w, http.StatusInternalServerError, "this session has no workspace to run in")
+		writeError(w, http.StatusInternalServerError, sessionNoPlace)
 		return
 	}
 	spec := queue.Spec{Prompt: body.Prompt, Model: body.Model, Session: ids.SessionID(body.Session), Awaits: awaits}
@@ -280,9 +280,6 @@ func (a *API) run(w http.ResponseWriter, r *http.Request) {
 	}
 	// Before the ask's on is made, as nothing is to come back.
 	if !a.turnMayRun(w, spec, ids.SessionID(body.Session)) {
-		return
-	}
-	if !a.mayAskUnboxed(w, who, scratch, ag) {
 		return
 	}
 	a.withAgent(&spec, ag)
@@ -363,15 +360,10 @@ func jobPlace(j queue.Job) ids.WorkspaceID {
 	return j.Spec.Workspace
 }
 
-// writeTurnRefused answers a turn its workspace may not run (queue.TurnRefusal):
-// 410 for a copy's, which never comes back, and 409 for one that gives its agent
-// more room than its mode.
+// writeTurnRefused answers a turn that may not run where it would (queue.TurnRefusal).
 func writeTurnRefused(w http.ResponseWriter, no *queue.ModeRefused) {
-	code := http.StatusConflict
-	if no.Gone {
-		code = http.StatusGone
-	}
-	writeError(w, code, no.Why)
+	why, code := queue.Refused(no)
+	writeError(w, code, why)
 }
 
 // turnMayRun asks queue.TurnRefusal of a turn of spec in session, before
@@ -390,23 +382,13 @@ func (a *API) turnMayRun(w http.ResponseWriter, spec queue.Spec, session ids.Ses
 
 // answerQueued answers a turn's job write: its refusal, or the turn.
 func (a *API) answerQueued(w http.ResponseWriter, r *http.Request, job queue.Job, created bool, err error) {
-	var removed *queue.RunnerRemovedError
-	var refused *queue.ModeRefused
+	if why, code := queue.Refused(err); why != "" {
+		writeError(w, code, firstNonEmpty(a.needsWhy(callerOf(r), err), why))
+		return
+	}
 	switch {
-	case errors.As(err, &removed):
-		writeError(w, http.StatusConflict, removed.Error())
-		return
-	case errors.As(err, &refused):
-		writeTurnRefused(w, refused)
-		return
 	case errors.Is(err, queue.ErrKeyConflict):
 		writeError(w, http.StatusConflict, "idempotency_key already started a turn with other fields; send a new key for a new turn")
-		return
-	case errors.Is(err, queue.ErrSessionClosed):
-		writeError(w, http.StatusConflict, "this session is closed; it takes no more turns")
-		return
-	case errors.Is(err, queue.ErrSessionEnded):
-		writeError(w, http.StatusConflict, queue.SessionEnded)
 		return
 	case a.writeKeyEnded(w, r, err):
 		return
@@ -567,7 +549,7 @@ func (a *API) turnAgent(w http.ResponseWriter, id ids.AgentID, session ids.Sessi
 // sessionAgentRemoved is why a turn in session, whose own agent was removed, is
 // refused, and the way on (#410).
 func sessionAgentRemoved(session ids.SessionID) error {
-	return errors.New("This session's agent was removed, so the session takes no more turns. To go on, start a new session and ask its agent to continue from session " + string(session) + ".")
+	return errors.New(queue.AgentRemovedWhy(session))
 }
 
 // agentRemoved is why a turn on a removed agent is refused: 403, as for any

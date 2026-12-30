@@ -15,6 +15,7 @@ import (
 	"github.com/staysup/agentbus/body"
 	"github.com/staysup/agentbus/event"
 	"github.com/staysup/agentbus/harness"
+	"github.com/staysup/agentbus/packages/packagestest"
 	"github.com/staysup/agentbus/run"
 	"github.com/staysup/agentbus/store"
 	"github.com/staysup/agentbus/testwait"
@@ -216,7 +217,7 @@ func TestTurnToken(t *testing.T) {
 	withAgents(t, e)
 	// Its turn works in a scratch, in a box, and the key it acts with changes no
 	// permissions and reaches no session named other.
-	held := saveWorker(t, e, `{"name":"Held","harness":"claude","access":"subscription","mode":"direct","policy":{"forbid":[{"action":"permissions"},{"action":"applyWorkspace"},{"action":"read","on":"Session::other"},{"action":"write","on":"Session::other"}]}}`)
+	held := saveWorker(t, e, `{"name":"Held","harness":"claude","access":"subscription","mode":"direct","home":"person","policy":{"forbid":[{"action":"permissions"},{"action":"applyWorkspace"},{"action":"read","on":"Session::other"},{"action":"write","on":"Session::other"}]}}`)
 	s := startTurn(t, e, fmt.Sprintf(`{"agent":%q,"prompt":"the first needle"}`, held.ID))
 	vars := childVars(t, dir, 0)
 	tok, url := toolsOf(t, filepath.Join(dir, "tools-0"))
@@ -281,7 +282,7 @@ func TestTurnToken(t *testing.T) {
 		{"GET", "/api/v0/events?session=" + other, "", 403},
 		{"GET", "/api/v0/version", "", 200},
 		// Limit 3: it never changes its own brakes.
-		{"POST", "/api/v0/agents", `{"harness":"claude","access":"subscription","name":"x","mode":"direct"}`, 403},
+		{"POST", "/api/v0/agents", packagestest.Agent(`{"harness":"claude","access":"subscription","name":"x","mode":"direct"}`), 403},
 		// It archives no session, its own included (turnArchiveRefused).
 		{"PATCH", "/api/v0/sessions/" + own, `{"archived":true}`, 403},
 		{"PATCH", "/api/v0/sessions/" + other, `{"archived":true}`, 403},

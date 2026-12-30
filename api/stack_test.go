@@ -51,8 +51,11 @@ type stack struct {
 	holdsReport bool
 }
 
-// passWall is a stand-in for the wall that runs the harness as it is.
-func passWall(_ run.Wall, argv []string) ([]string, string, error) { return argv, "stand-in", nil }
+// passWall is a stand-in for the wall that runs the harness as it is. Like the
+// wall, it makes the folder it was given, where a turn in a boxed scratch starts.
+func passWall(w run.Wall, argv []string) ([]string, string, error) {
+	return argv, "stand-in", os.MkdirAll(w.Dir, 0o700)
+}
 
 // stackEnv is an API on loopback with a whole stack behind it.
 // holdUntil is a shell loop a fake agent holds in until file exists, or
@@ -94,7 +97,9 @@ func stackEnv(t *testing.T, s stack) *env {
 	// A boxed turn runs in a wall. These tests are not about the wall, so the
 	// stand-in runs the harness as it is (run/wall_integration_test.go and
 	// package wall test the wall itself).
-	runCfg := run.Config{Store: st, BaseURL: base, ToolsFiles: t.TempDir(), TurnTempRoot: t.TempDir() + "/ab", TurnTempOwner: "test", Wire: s.wire, Settings: cfgStore,
+	// As every real runner, it keeps agents' homes: a new agent has one.
+	homes := t.TempDir()
+	runCfg := run.Config{AgentHomes: filepath.Join(homes, "agents"), HomesMade: filepath.Join(homes, "made"), Store: st, BaseURL: base, ToolsFiles: t.TempDir(), TurnTempRoot: t.TempDir() + "/ab", TurnTempOwner: "test", Wire: s.wire, Settings: cfgStore,
 		RunGrace: s.grace, OutputGrace: s.outputGrace, Wall: passWall,
 		// Its turns' scripts print a result line first and then hold, which
 		// no harness does: the done grace would end every held turn.

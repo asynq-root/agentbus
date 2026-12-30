@@ -14,7 +14,9 @@ package api
 // route's action.
 
 import (
+	"bytes"
 	"encoding/json"
+	"reflect"
 	"strings"
 
 	"github.com/staysup/agentbus/event"
@@ -52,9 +54,10 @@ func (a *API) eventsFor(c *caller, action string) *eventReader {
 }
 
 // serves is the event data holds as the caller is sent it, ok false when it may
-// not read it: as the record holds it, less a field its guard left out (by), and
-// its error as they may read it (reason). One that cannot be read is served to a
-// caller that holds everything alone.
+// not read it: as the record holds it, less a field its guard left out, less
+// each by, who did it, that it may not read (hideBy), and its error as they may
+// read it (reason). One that cannot be read is served to a caller that holds
+// everything alone.
 func (r *eventReader) serves(data []byte) (out []byte, ok bool) {
 	if r.all {
 		return data, true
@@ -66,10 +69,23 @@ func (r *eventReader) serves(data []byte) (out []byte, ok bool) {
 	if json.Unmarshal(data, &of) != nil {
 		return nil, false
 	}
-	if of.Session != "" && of.Kind != event.SessionCreated {
-		return data, r.session(of.Session)
-	}
 	var e event.Event
+	if of.Session != "" && of.Kind != event.SessionCreated {
+		// The session's, whole, but for who did it (hideBy): read only when
+		// it may say so.
+		if !r.session(of.Session) {
+			return nil, false
+		}
+		if !bytes.Contains(data, []byte(`"by":`)) {
+			return data, true
+		}
+		if json.Unmarshal(data, &e) != nil {
+			return nil, false
+		}
+		clear(r.sent)
+		r.hideBy(reflect.ValueOf(&e), "")
+		return r.resend(data)
+	}
 	if json.Unmarshal(data, &e) != nil {
 		return nil, false
 	}
@@ -81,11 +97,17 @@ func (r *eventReader) serves(data []byte) (out []byte, ok bool) {
 	} else if guard := eventGuards[e.Kind]; guard == nil || !guard(r, &e) {
 		return nil, false
 	}
+	r.hideBy(reflect.ValueOf(&e), "")
 	if e.Error != "" && (e.On != nil || e.Automation != nil) {
 		if text := r.reason(e.Error, r.a.keptOf(&e)); text != e.Error {
 			r.sent["error"] = text
 		}
 	}
+	return r.resend(data)
+}
+
+// resend is data with the fields r.sent names told as it says.
+func (r *eventReader) resend(data []byte) ([]byte, bool) {
 	for path, told := range r.sent {
 		var err error
 		if data, err = resent(data, path, told); err != nil {
@@ -141,11 +163,12 @@ type eventGuard func(r *eventReader, e *event.Event) bool
 // facts on the API.
 var eventGuards = map[event.Kind]eventGuard{
 	// A key's own policy, its name and its version.
-	event.KeyCreated:    byKey,
-	event.KeyUpdated:    byKey,
-	event.KeyRevoked:    byKey,
-	event.SignInCreated: byKey,
-	event.SignInEnded:   byKey,
+	event.KeyCreated:        byKey,
+	event.KeyUpdated:        byKey,
+	event.KeyRevoked:        byKey,
+	event.KeySecretReplaced: byKey,
+	event.SignInCreated:     byKey,
+	event.SignInEnded:       byKey,
 	// It quotes a line of a key's policy and names the keys above the one that
 	// asked, so it is read as those keys are; and it names an object, so that
 	// one's own read is asked too. No route lists refusals: GET /keys/{id} is
@@ -194,13 +217,15 @@ var eventGuards = map[event.Kind]eventGuard{
 		return r.may("getIntegration", "") && r.may("listSecrets", "")
 	},
 
-	event.RunnerEnrolled: asks("listRunners", ""),
-	event.RunnerGone:     asks("listRunners", ""),
-	event.RunnerBack:     asks("listRunners", ""),
-	event.RunnerAsked:    asks("listRunners", ""),
-	event.RunnerDeclined: asks("listRunners", ""),
-	event.RunnerReported: asks("listRunners", ""),
-	event.RunnerRemoved:  asks("listRunners", ""),
+	event.RunnerEnrolled:     asks("listRunners", ""),
+	event.RunnerGone:         asks("listRunners", ""),
+	event.RunnerBack:         asks("listRunners", ""),
+	event.RunnerAsked:        asks("listRunners", ""),
+	event.RunnerDeclined:     asks("listRunners", ""),
+	event.RunnerReported:     asks("listRunners", ""),
+	event.RunnerRemoved:      asks("listRunners", ""),
+	event.RunnerLabelSet:     asks("listRunners", ""), // as the machine's row does
+	event.RunnerLabelRemoved: asks("listRunners", ""),
 	event.FolderRegistered: func(r *eventReader, e *event.Event) bool {
 		reach, err := r.c.limits.machines(r.a)
 		return err == nil && r.may("listFolders", "") && reach.folder(e.Machine, e.FolderRef)

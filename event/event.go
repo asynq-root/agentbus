@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/staysup/agentbus/ids"
+	"github.com/staysup/agentbus/needs"
 )
 
 // Kind names what happened.
@@ -181,6 +182,10 @@ const (
 	RunnerGone            Kind = "runner.gone"
 	RunnerReported        Kind = "runner.reported"
 	RunnerRemoved         Kind = "runner.removed"
+	// RunnerLabelSet and RunnerLabelRemoved: a label was set on a machine
+	// through the API, or one so set was removed (Runner, Label, By).
+	RunnerLabelSet     Kind = "runner.label_set"
+	RunnerLabelRemoved Kind = "runner.label_removed"
 	// RunnerAsked and RunnerDeclined: a machine asked to join (agentbus
 	// join), and that request ended unapproved (Join, with its reason);
 	// approved, it is runner.enrolled. RunnerBack: a runner that was gone
@@ -203,6 +208,9 @@ const (
 	SignInEnded   Kind = "signin.ended"
 	// KeyUpdated: a key's policy was changed (PATCH /api/v0/keys/{id}).
 	KeyUpdated Kind = "key.updated"
+	// KeySecretReplaced: a key's secret was replaced (POST /api/v0/keys/{id}/secret).
+	// Never its secret or hash.
+	KeySecretReplaced Kind = "key.secret_replaced"
 	// ActionRefused: a key's or a turn's policy refused an action
 	// (policy.Decide): Action, Resource and the Rule that decided, and By; of a
 	// call through an integration, ToolName and IntegrationKind too.
@@ -450,6 +458,8 @@ var Kinds = []KindInfo{
 	{RunnerDeclined, "A request to join ended without the machine joining: join holds its id and name, as runner.asked had them, and reason: refused (the person refused it), withdrawn (the machine stopped waiting, as agentbus join does on Ctrl-C) or expired (nobody approved it in 15 minutes; told within about 10 seconds of its expiry). Stored once per request. No session.", []string{"join"}},
 	{RunnerReported, "A runner's report changed what a client reads of its CLIs: its first report since it started, or a CLI found or no longer found, its version, its login or its models. runner is its machine's id; GET /api/v0/runners/{runner} and GET /api/v0/harnesses hold the report. A client that shows sign-in states reads them again on it, rather than waiting for its next poll. No session.", []string{"runner"}},
 	{RunnerRemoved, "The person removed a runner that was offline (POST /api/v0/runners/{id}/remove): runner is its machine's id. Its token works no more and it is no longer listed; its sessions, jobs and their events stay, but its sessions take no more turns or reviews. No session.", []string{"runner"}},
+	{RunnerLabelSet, "A label was set on a machine through the API (PUT /api/v0/runners/{id}/labels/{label}), by whoever installed what it names: runner is the machine's id, label the label (a name, or a name@version such as claude@2.1.358), and by who set it: the person (through a key, named) or an agent's turn. A beat of the machine's runner never removes it; GET /api/v0/runners lists it in labels and labels_set. Setting a label already set is no change and stores nothing. The set and this event are stored together: control's database keeps the event until the record has it. No session.", []string{"runner", "label"}},
+	{RunnerLabelRemoved, "A label set on a machine through the API was removed (DELETE /api/v0/runners/{id}/labels/{label}): runner is the machine's id, label the label, and by who removed it. Stored once per removal, after the runner.label_set it ends. No session.", []string{"runner", "label"}},
 	{SettingsChanged, "The settings changed, through the API or by the one-time import of the settings files: setting is permissions or agents, and before 0.7.4 instructions too; keys names what changed (a policy key such as context.history_budget, text for the instructions, an agent id, id.field such as a_1234.model, or with the id a_1234.removed when the agent was removed); settings_version is the settings version the change made, absent on a change of agents since 0.7.3, which are not kept with the settings. On an import, file is the file the setting came from. An agent made from a package: package names it (its name and version), kept once, on this create. A build that changed a default writes the old value into the person's policy on its first start: a change of permissions with no file, whose keys are those defaults. Names only: never a value, so never a secret. The change and this event are stored together: control's database keeps the event until the record has it. No session.", []string{"setting"}},
 	{SignInCodeMade, "A new one-time sign-in link for the cockpit was made through the API (POST /api/v0/signin/codes with an API key), or through agentbus open's socket in the data folder, which needs no key. The code is never in the record. No session.", nil},
 	{KeyCreated, "An API key was made: by POST /api/v0/keys, with a key or by an agent's turn (by says which), or as the person's first key at setup; or a root key with no value, when the person signed in with agentbus open's link after the root key was revoked. An agent's own key is made with the agent (POST /api/v0/agents): agent_id names the agent, and it has no value. key_id and key_name name the key, key_policy holds its own lines and key_version is 1. A value and its hash are never in the record. No session.", []string{"key_id", "key_name"}},
@@ -463,6 +473,7 @@ var Kinds = []KindInfo{
 	{ActionRefused, "A policy refused an action of a key or a turn, a read too: policy_action is the action asked (an operation's name, such as startTurn or createKey), policy_resource the object it was asked on (Type::name, such as Session::s1; Type::* for every item of a type, as a list is asked; Type:: for one being made; absent for an action on no typed object, such as a setting), rule the line that refused with the key that holds it (such as key_ab12 forbid permissions, or key_ab12: no allow matches), policy_side whose act it was (asker: a key acting for itself, or a turn asking for a turn; agent: a turn's own action), policy_chain the keys it was decided by, the acting key first, of a call through an integration (policy_action use) tool_name the call and integration_kind the kind it was decided at, and by who asked: the person through a key, named, or an agent's turn. The same refusal of the same caller again within a minute is not recorded, and repeats, on the next one that is, says how many were left out since the one before. The request was answered with 403 saying the same, but for a list of models asked to refresh, which answers 200 with the one it kept. An item a list leaves out is not recorded. Never a secret or a token. No session.", []string{"policy_action", "rule", "policy_side"}},
 	{KeyUpdated, "A key's policy was changed (PATCH /api/v0/keys/{id}): key_id and key_name name it, agent_id the agent when it is an agent's own, key_policy holds its own lines as they are now, key_version the version the change made, and by who changed it. It applies to the key's next request, and to a turn of its agent at the next start. Stored once per change. No session.", []string{"key_id", "key_name", "key_version"}},
 	{KeyRevoked, "A key was revoked (DELETE /api/v0/keys/{id}, or DELETE /api/v0/agents/{id}, which ends the agent's own key: agent_id names the agent): key_id and key_name name it, and by who revoked it. It and every key made below it are refused from their next use, and so are their cockpit sign-ins, which get no signin.ended of their own. Turns that run finish. Stored once per key. No session.", []string{"key_id", "key_name"}},
+	{KeySecretReplaced, "A key's secret was replaced (POST /api/v0/keys/{id}/secret): key_id and key_name name the key, and by says who replaced it. The old secret is refused from its next use, while the key, its policy, its keys below (including agents' own), its cockpit sign-ins and all its work go on. A secret and its hash are never in the record. No session.", []string{"key_id", "key_name"}},
 	{SignInCreated, "A cockpit sign-in was made (POST /api/v0/signin): a credential of the key in key_id and key_name, which a browser holds in place of the key's value. signin holds its id and its label (the browser and the day). by is who made the one-time code it was traded for: the person through a key, an agent's turn, or absent for agentbus up or agentbus open. It has no policy and owns nothing: what it asks is asked by its key, and the record names the key, with by.signin. Its secret and its hash are never in the record. No session.", []string{"key_id", "signin"}},
 	{SignInEnded, "A cockpit sign-in ended: key_id and key_name name its key, signin its id, label and reason: ended (DELETE /api/v0/keys/{id}/signins/{signin}, by its key, a key above it, or the sign-in itself; by says who) or limit (its key's eleventh sign-in ended the one used longest ago; by is who made that one). Only that browser loses access: its key, and what the key made, are untouched. The end of its key, or of one above it, ends it too, with no event of its own (key.revoked). No session.", []string{"key_id", "signin"}},
 	{TurnChanged, "Retired in 0.7.7 with Copy; only in older records. What the turn changed in its session's copy, from its start to its end. A command an agent's turn handed over (run_command) has none: what it wrote is in the next turn's. Stored by control once it accepts the turn's end, at most once per turn: changes holds the changed files (path, change, size, sha256 at the end, sha256_before at the start) and, for small text files, each one's unified diff (at most 1 MiB for the whole turn; diffs_cut says some were left out) and content. A binary file has its path, size and hashes only. The file list can be cut: truncated says it is not complete, because files were left out (past 1,000, or when the whole was too large to send; count still counts them) or because the copy held more files than a checkpoint keeps (then count misses some too). Absent for a turn that ran in no folder; for a turn in a direct workspace (sandbox false), whose changes went straight into the person's folder and AgentBus keeps no record of them; and for turns from before 0.5, whose changes are in their job. A direct turn from before 0.6.5 may still have one. From 0.6.6 changeset and checkpoint name what an apply up to the turn writes; changes is absent when the turn's end sent no file list.", []string{"session", "turn"}},
@@ -711,7 +722,9 @@ type Event struct {
 	// Runner, only on turn.taken and the runner.* events: the machine's id (con_...). An
 	// event written before 0.7.1 holds the runner row's own id (run_...) and
 	// is read as it was written.
-	Runner string `json:"runner,omitempty" doc:"On turn.taken, runner.enrolled, runner.reported, runner.gone, runner.back and runner.removed: the machine's id (con_ and 16 hex digits), as GET /api/v0/runners names it. An event stored before 0.7.1 holds the runner's sign-in id (run_...) as it was written."`
+	Runner string `json:"runner,omitempty" doc:"On turn.taken, runner.enrolled, runner.reported, runner.gone, runner.back, runner.removed, runner.label_set and runner.label_removed: the machine's id (con_ and 16 hex digits), as GET /api/v0/runners names it. An event stored before 0.7.1 holds the runner's sign-in id (run_...) as it was written."`
+	// Label, only on runner.label_set and runner.label_removed: the label.
+	Label string `json:"label,omitempty" doc:"On runner.label_set and runner.label_removed: the label set or removed, a name or a name@version such as claude@2.1.358."`
 	// KeyID and KeyName: on key.created and key.revoked, the key; on a turn's
 	// events, the API key the person started the turn with, bound by control
 	// from the turn's job (jobs/record.go). Never its value.
@@ -762,7 +775,7 @@ type Event struct {
 	Policy string `json:"policy,omitempty" doc:"On a turn's events: the mode the turn ran under, direct. Absent for a turn with no folder (which said copy before 0.7.7), and before 0.6.16. copy or sandbox on an older turn that worked in a copy."`
 	// By, on key.created, key.revoked, secret.set, secret.removed, on.registered,
 	// settings.changed and an old approval.decided: who did it.
-	By *By `json:"by,omitempty" names:",leave" doc:"On action.refused: who was refused: the person through a key, named, or an agent's turn. On key.created and key.revoked: who made or revoked it: the person (through a key, named), an agent's turn, or absent when AgentBus did (the first key, a sign-in past ten). On secret.set and secret.removed: who set or removed the secret. On on.registered: who registered it, an agent's turn or the person (through a key, by its id). On automation.added, automation.removed and automation.run.ended: who added or removed the automation, or stopped the run. On those and on on.registered it is left out, whole, for a reader who may not read the session, turn, agent or key it names: so there, absent means that nobody is recorded or that you may not read who it was. The event is sent all the same. On settings.changed: who changed the settings, absent for AgentBus's own changes (an import, an upgrade) and before 0.6.16. On session.archived: who archived the session or brought it back, absent for retention (before 0.7.4) and before 0.7.2. On approval.decided: who answered through the approvals API, absent when the gate or the runner ended it, and before 0.6.16."`
+	By *By `json:"by,omitempty" doc:"On action.refused: who was refused: the person through a key, named, or an agent's turn. On key.created and key.revoked: who made or revoked it: the person (through a key, named), an agent's turn, or absent when AgentBus did (the first key, a sign-in past ten). On secret.set and secret.removed: who set or removed the secret. On runner.label_set and runner.label_removed: who set or removed the label: the person (through a key, named) or an agent's turn. On on.registered: who registered it, an agent's turn or the person (through a key, by its id). On automation.added, automation.removed and automation.run.ended: who added or removed the automation, or stopped the run. On settings.changed: who changed the settings, absent for AgentBus's own changes (an import, an upgrade) and before 0.6.16. On session.archived: who archived the session or brought it back, absent for retention (before 0.7.4) and before 0.7.2. On approval.decided: who answered through the approvals API, absent when the gate or the runner ended it, and before 0.6.16. On every event, and every by inside one, it is left out, whole, for a reader who may not read the session, turn, agent or key it names: so absent means that nobody is recorded or that you may not read who it was. The event is sent all the same."`
 	// Setting, Keys and File, only on settings.changed: which setting
 	// changed, the names of what changed, and on an import the file it came
 	// from. Never a value.
@@ -771,7 +784,7 @@ type Event struct {
 	File    string   `json:"file,omitempty" doc:"On settings.changed of the one-time import: the file the setting came from, permissions.toml, instructions.md or agents.json. Before 0.5: the file written."`
 	// Package, only on the settings.changed of an agent made from a
 	// package: which package, by name and version.
-	Package *PackageRef `json:"package,omitempty" doc:"On settings.changed of an agent made from a package (POST /api/v0/agents with from), once, on its create: {package, version}, the package's name and the version the agent was made from. The agent keeps the same as its from. Absent on every other change, a later edit of that agent too."`
+	Package *PackageRef `json:"package,omitempty" doc:"On settings.changed of an agent made from a package (POST /api/v0/agents with from or file), once, on its create: {package, version, source, needs}, the package's name, the version the agent was made from, file as source when its text came with the create, and what that version needs of a machine. The agent keeps the same as its from. Absent on every other change, a later edit of that agent too."`
 	// SettingsVersion, on settings.changed and a run's turn.started: the
 	// settings version.
 	SettingsVersion int64 `json:"settings_version,omitempty" doc:"On settings.changed: the settings version the change made. On a run's turn.started: the settings version the turn started under. It moves up by one with every change; absent before 0.5."`
@@ -890,7 +903,15 @@ type Event struct {
 	// saved agent, its own (agents.HomeAgent), on the runner, so its
 	// vendor's resume is there (store.Continuation's ResumeAgentHome).
 	AgentHome ids.AgentID `json:"agent_home,omitempty" doc:"On run.started: the run's harness read the config of this saved agent's own home on its runner, not the person's (the agent's home is agent). Absent for a run in the person's config."`
-	Hold      string      `json:"hold,omitempty" doc:"On run.started and run.ended: names one run's child."`
+	// Login, on run.started of a run in the home of an agent made from
+	// 0.7.8 on: which login it ran on (harness.AgentLoginMachine,
+	// AgentLoginHome or AgentLoginNone).
+	Login string `json:"login,omitempty" doc:"On run.started of a run in the home of an agent made from 0.7.8 on (agent_home): the login it ran on. machine: the tool's own login on the runner's machine, as its user logged it in, with the tool's config in the agent's home. home: a login kept in the agent's home. none: a key, with no login of the tool's. Absent for any other run."`
+	// HomeWritten, on run.started: the agent's memory files the runner
+	// wrote into its home for this run (homefiles.WriteTexts), relative to
+	// the tool's config folder. Names only, never their text.
+	HomeWritten []string `json:"home_written,omitempty" doc:"On run.started of a run in the home of an agent made from 0.7.8 on: the agent's memory files written into its home for this run, as paths below the tool's config folder there, such as CLAUDE.md. Each file is written once in a home, and never over a file that is there. Absent when none was written."`
+	Hold        string   `json:"hold,omitempty" doc:"On run.started and run.ended: names one run's child."`
 	// ExitCode, only on run.ended from a run: the child's exit code, or
 	// 128 plus the signal that ended it. Nil for a child closed by a service
 	// restart.
@@ -902,12 +923,12 @@ type Event struct {
 
 	// ErrorTail, only on a run's run.ended of a child that exited with
 	// an error and was not stopped: the last lines it wrote to stderr, and
-	// the line of its stdout that Error's plain words replace, bounded, with anything shaped like a secret hidden.
+	// the error of its stdout that Error does not hold whole, bounded, with anything shaped like a secret hidden.
 	// Output and OutputBytes, only on the run.ended of a turn with no model
 	// (agent shell): the end of what its command line wrote.
 	Output      string `json:"output,omitempty" doc:"On the run.ended of a turn with no model (agent shell): the end of what its command line wrote to stdout and stderr together, at most 16 KiB, as valid UTF-8."`
 	OutputBytes int64  `json:"output_bytes,omitempty" doc:"With output: all the bytes the command line wrote, kept or not."`
-	ErrorTail   string `json:"error_tail,omitempty" doc:"On a run's run.ended of an agent that exited with an error: the last lines it wrote to stderr, at most 20 lines and 2 KiB, with anything shaped like a token or key replaced by [hidden]. When error holds plain words in place of a line the agent wrote on its stdout, that line is the last one here. Absent when it exited 0, was stopped, or wrote nothing there, and when all it kept is one line whose start was cut (it may begin inside a secret)."`
+	ErrorTail   string `json:"error_tail,omitempty" doc:"On a run's run.ended of an agent that exited with an error: the last lines it wrote to stderr, at most 20 lines and 2 KiB, with anything shaped like a token or key replaced by [hidden]. When error does not hold all of an error the agent wrote on its stdout (such as claude's result with is_error), because plain words stand in its place or it is longer than error's one line of 300 bytes, all of it is the last here, within the same bounds. Absent when it exited 0, was stopped, or wrote nothing there, and when all it kept is one line whose start was cut (it may begin inside a secret)."`
 	// State, only on a run's run.ended: how the turn ended, as the
 	// turn list says it (finished, failed or stopped). With failed, Error
 	// says why (ErrorLine).
@@ -1242,8 +1263,11 @@ type PreviewedFile struct {
 // PackageRef names one version of a package (GET /api/v0/packages): what a
 // thing made from one keeps as its from.
 type PackageRef struct {
-	Package string `json:"package" doc:"The package's name: an agent package, as GET /api/v0/packages?kind=agent lists it."`
+	Package string `json:"package" doc:"The package's name: an agent package, as GET /api/v0/packages?kind=agent lists it, or as its own file has it (source)."`
 	Version int    `json:"version" doc:"The package's version the thing was made from."`
+	Source  string `json:"source,omitempty" doc:"file: the package's text came with the create (file on POST /api/v0/agents), so GET /api/v0/packages does not list it, and one listed there under the same name is another package. Absent: a package this list has, or had."`
+	// Needs decide where the agent's turns run (queue/needs.go).
+	Needs []needs.RunnerNeed `json:"needs,omitempty" doc:"What that version needs of a machine (its needs.runner), kept as the agent was made: its turns run only on a machine that has all of it. A later version of the package changes nothing here. Absent: the version needed nothing, or the agent was made before AgentBus 0.7.8, and its turns run where they always did."`
 }
 
 // By says who asked for something, by the kind of token it came with. Never
@@ -1395,7 +1419,7 @@ type Origin struct {
 	ReplyTo ids.MessageID `json:"reply_to,omitempty" doc:"result: the id of the message the delivered work answers: the latest message its session was given before the work ended, not counting results delivered into it. For an ask_agent session it is the ask (ask_agent's message). Absent for a command's result and for work asked for before 0.6.14."`
 	// MadeIn, on a session.created, in place of Session: the session whose turn
 	// opened this one and hears no result of it, or made the timer that did. Not
-	// Session: an archive of that one leaves this one alone (store.UnderCopy reads both).
+	// Session: an archive of that one leaves this one alone.
 	MadeIn string `json:"made_in,omitempty" doc:"On a session.created, in place of session: the session of the turn that opened this one with report none, of the turn whose run's step opened it, or, for on, of the turn that registered the timer. This session is then below none, and an archive of that one leaves it alone. Absent when a key did."`
 	// On and Due, for on: the timer, and the due time it fired for.
 	On  string     `json:"on,omitempty" doc:"on: the id of the timer that started the turn (on_...)."`

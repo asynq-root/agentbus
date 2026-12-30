@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/staysup/agentbus/event"
+	"github.com/staysup/agentbus/packages/packagestest"
 	"github.com/staysup/agentbus/store"
 	"github.com/staysup/agentbus/testwait"
 )
@@ -177,10 +178,10 @@ func TestXProcTerminalSessionTakesNoBoxedTurn(t *testing.T) {
 	f := x.folders()[0]
 	agents := map[string]string{}
 	for _, body := range []map[string]any{
-		{"mode": "direct", "name": "BoxedClaude", "harness": "claude", "access": "subscription"},
-		{"mode": "direct", "name": "BoxedOpenCode", "harness": "opencode", "access": "openrouter", "model": "z-ai/glm-5.3-flash", "key_env": "AB_TEST_OR_KEY"},
+		{"home": "person", "mode": "direct", "box": "", "name": "BoxedClaude", "harness": "claude", "access": "subscription"},
+		{"home": "person", "mode": "direct", "box": "", "name": "BoxedOpenCode", "harness": "opencode", "access": "openrouter", "model": "z-ai/glm-5.3-flash", "key_env": "AB_TEST_OR_KEY"},
 	} {
-		code, raw := x.post("/api/v0/agents", body)
+		code, raw := x.post("/api/v0/agents", packagestest.Fields(body))
 		var a struct{ ID, Box string }
 		if code != http.StatusCreated || json.Unmarshal(raw, &a) != nil || a.ID == "" || a.Box == "none" {
 			t.Fatalf("save the boxed agent %s: %d %s", body["name"], code, raw)

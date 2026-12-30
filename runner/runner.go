@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -58,8 +59,9 @@ type Config struct {
 	Engine *run.Engine
 	Store  *store.Store
 
-	// Workdir holds the copies releases before 0.7.7 made, one per session,
-	// each named after its session. The runner names it and opens nothing there.
+	// Workdir holds what releases before 0.7.7 left there, which is the person's to
+	// remove. The runner makes and removes nothing in it: the storage report counts
+	// it in the whole.
 	Workdir string
 	// Scratch holds the scratch folder of each session with no working folder,
 	// named after the session (scratch.go), beside Workdir in the runner's
@@ -170,6 +172,9 @@ type Config struct {
 	LimitAfter func(d time.Duration) <-chan time.Time
 	HTTP       *http.Client
 	Logf       func(format string, args ...any)
+	// Say shows the person who started the runner a line, where they started
+	// it; Logf's go to the log alone. Nil shows none.
+	Say func(format string, args ...any)
 }
 
 // ReasonRunnerStopped: the runner was shut down while the job ran, and
@@ -206,7 +211,11 @@ type Runner struct {
 	// is removed (removals.go).
 	agentUse uses[ids.AgentID]
 	homesMu  sync.RWMutex
-	down     retry // the take loops' wait while control does not answer
+	// durable writes the runner's own state files whole (durable.go).
+	durable durable
+	down    retry   // the take loops' wait while control does not answer
+	old     saidOld // whether control is older than this runner (oldcontrol.go)
+	started bool    // past its start: Enroll answered it
 	// entries are the outbox entries' locks and paces, by attempt
 	// (entryOf).
 	entriesMu sync.Mutex
@@ -284,6 +293,8 @@ type Runner struct {
 	// (turnattempts.go). A turn runs one attempt at a time.
 	attemptsMu sync.Mutex
 	attempts   map[string]*attempt
+	// runCtx is Run's: it ends when the runner is told to stop (pastStop).
+	runCtx context.Context
 }
 
 // state is what StateFile keeps.
@@ -300,6 +311,14 @@ type state struct {
 // none.
 var ErrNotSignedIn = errors.New("this machine has not joined this control, or control no longer accepts it: run agentbus join with control's address")
 
+// CallLimit is how long a call to control may take when Config.HTTP sets
+// none: the long poll's, and a little more. A body adds to it (callLimit).
+const CallLimit = jobs.MaxWait + 15*time.Second
+
+// controlClient is the one client of a runner's calls to control: limit is a
+// small call's (callLimit).
+func controlClient(limit time.Duration) *http.Client { return &http.Client{Timeout: limit} }
+
 // Enroll adds the runner to the control plane: with the identity saved in
 // StateFile (by an earlier enroll, or by agentbus login) when control still
 // accepts it, else with the enrollment token. Without one it answers
@@ -313,7 +332,7 @@ func Enroll(ctx context.Context, cfg Config) (*Runner, error) {
 		return nil, errors.New("runner: an engine and its store are required")
 	}
 	if cfg.HTTP == nil {
-		cfg.HTTP = &http.Client{Timeout: jobs.MaxWait + 15*time.Second}
+		cfg.HTTP = controlClient(CallLimit)
 	}
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
@@ -323,7 +342,8 @@ func Enroll(ctx context.Context, cfg Config) (*Runner, error) {
 	}
 	// One client for every call to control, with the long poll's limit. A
 	// call that renews a lease runs out sooner, at a third of the lease
-	// (attempt.post), and is sent again. Until 2026-12-20 calls other than
+	// (attempt.post), and is sent again; a call with a large body gets longer,
+	// the time its body takes on a slow link (callLimit). Until 2026-12-20 calls other than
 	// take ran out at 10 s (a guess), and a restart's first call that did
 	// stopped the runner.
 	fresh := func() *Runner {
@@ -340,11 +360,24 @@ func Enroll(ctx context.Context, cfg Config) (*Runner, error) {
 		var rn jobs.RunnerBeatReply
 		var status int
 		for {
+			var no refusal
+			rn = jobs.RunnerBeatReply{}
 			// Generation 0 names no report: the identity check alone. Control
 			// answers the generation it holds, which this process counts on from.
 			var err error
-			status, err = call(ctx, r.client(), cfg.Queue+"/api/v0/runner/heartbeat", st.Token,
-				jobs.RunnerBeat{Labels: cfg.Labels, Protocol: jobs.ProtocolVersion}, &rn)
+			status, err = callErr(ctx, r.client(), cfg.Queue+"/api/v0/runner/heartbeat", st.Token,
+				jobs.RunnerBeat{Labels: cfg.Labels, Protocol: jobs.ProtocolVersion}, &rn, &no)
+			// A saved identity, from a restart or agentbus login, checks control
+			// the same way a fresh enrol does, and waits for an older one to be
+			// updated (oldcontrol.go).
+			if err == nil {
+				if old := r.olderControl(ctx, status, rn.ControlVersion, no.Error); old != nil {
+					if !r.waitOlder(ctx) {
+						return nil, old
+					}
+					continue
+				}
+			}
 			// A status control answered stands even when its body could not
 			// be read, but a 2xx that could not be used is no answer.
 			if status != 0 && status < 500 && (err == nil || status/100 != 2) {
@@ -359,11 +392,6 @@ func Enroll(ctx context.Context, cfg Config) (*Runner, error) {
 		}
 		r.down.answered()
 		if status == http.StatusOK {
-			// A saved identity, from a restart or agentbus login, checks control
-			// the same way a fresh enrol does: its reply carries the version.
-			if refuseControl(rn.ControlVersion, cfg.Version) {
-				return nil, oldControlErr(rn.ControlVersion, cfg.Version)
-			}
 			r.id, r.token, r.name = st.Runner, st.Token, rn.Name
 			r.ctlProto.Store(int32(rn.Protocol))
 			r.heartbeat, r.lease = time.Duration(st.HeartbeatMS)*time.Millisecond, time.Duration(st.LeaseMS)*time.Millisecond
@@ -387,7 +415,15 @@ func Enroll(ctx context.Context, cfg Config) (*Runner, error) {
 				ok, st := r.beat(ctx)
 				if ok {
 					r.down.answered()
+					r.started = true
 					return r, nil
+				}
+				if old := r.oldNow(); old != nil && st == http.StatusBadRequest {
+					// Control went back since the check above.
+					if !r.waitOlder(ctx) {
+						return nil, old
+					}
+					continue
 				}
 				if st != 0 && st < 500 {
 					status = st
@@ -412,36 +448,38 @@ func Enroll(ctx context.Context, cfg Config) (*Runner, error) {
 		return nil, ErrNotSignedIn
 	}
 	var e jobs.Enrolled
-	status, err := call(ctx, r.client(), cfg.Queue+"/api/v0/runner/register", cfg.EnrollToken,
+	var no refusal
+	status, err := callErr(ctx, r.client(), cfg.Queue+"/api/v0/runner/register", cfg.EnrollToken,
 		jobs.EnrollRequest{Name: cfg.Name, Labels: cfg.Labels, Protocol: jobs.ProtocolVersion,
-			Capabilities: r.caps(nil, nil)}, &e)
+			Capabilities: r.caps(nil, nil)}, &e, &no)
 	if err != nil {
 		return nil, err
-	}
-	if status != http.StatusCreated {
-		return nil, fmt.Errorf("runner: enroll answered %d", status)
 	}
 	// Upgrade control first: a runner refuses a control older than itself,
 	// learned from the enroll reply. Such control reads the old record shape
 	// this runner no longer writes (a review's verdict, a delivered reply) and
 	// offers routes this runner's instructions no longer name, so it would
 	// quietly lose work. A newer control, or an older runner on it, is fine.
-	if refuseControl(e.ControlVersion, cfg.Version) {
-		return nil, oldControlErr(e.ControlVersion, cfg.Version)
+	// It stops here and does not wait: the token is spent, or up's own.
+	if old := OldControlOf(ctx, r.client(), cfg.Queue, status, e.ControlVersion, no.Error, cfg.Version); old != nil {
+		return nil, old
 	}
-	r.id, r.token, r.name = e.Runner.ID, e.Token, e.Runner.Name
+	if status != http.StatusCreated {
+		return nil, fmt.Errorf("runner: enroll answered %d", status)
+	}
+	r.id, r.token, r.name, r.started = e.Runner.ID, e.Token, e.Runner.Name, true
 	r.ctlProto.Store(int32(e.Protocol))
 	r.heartbeat, r.lease = time.Duration(e.Heartbeat)*time.Millisecond, time.Duration(e.Lease)*time.Millisecond
 	r.setInterval(e.ProbeMS)
 	if cfg.StateFile != "" {
-		if err := saveState(cfg.StateFile, state{e.Runner.ID, e.Token, e.Heartbeat, e.Lease}); err != nil {
+		if err := saveState(r.durable, cfg.StateFile, state{e.Runner.ID, e.Token, e.Heartbeat, e.Lease}); err != nil {
 			return nil, err
 		}
 	}
 	return r, nil
 }
 
-// refuseControl says whether a runner of version mine refuses to start against
+// refuseControl says whether a runner of version mine does not start against
 // a control whose reply carried controlVersion. A runner that is not a release
 // (a dev build) never refuses. A release runner refuses a control that is an
 // older release, and one that sent no version at all -- control before 0.6,
@@ -451,15 +489,6 @@ func refuseControl(controlVersion, mine string) bool {
 		return false
 	}
 	return controlVersion == "" || controlOlder(controlVersion, mine)
-}
-
-// oldControlErr is the plain line a refused runner stops with.
-func oldControlErr(controlVersion, mine string) error {
-	had := controlVersion
-	if had == "" {
-		had = "a release before 0.6 (it does not report its version)"
-	}
-	return fmt.Errorf("control is %s, this runner is %s: upgrade control first", had, mine)
 }
 
 // controlOlder is true only when both are releases (major.minor.patch) and
@@ -506,11 +535,16 @@ var ErrIdentityThere = errors.New("runner: a runner's identity is already saved 
 // Enroll reads it: what agentbus login does once the person approved the
 // machine. It never replaces one already there (ErrIdentityThere), so of two
 // logins on one data folder the first to be approved keeps it. Whole or not
-// at all: written aside, then linked into place.
+// at all: written aside and flushed, then linked into place (durable).
 func SaveIdentity(path string, rn queue.Runner, token string, heartbeatMS, leaseMS int64) error {
+	return saveIdentity(durable{}, path, rn, token, heartbeatMS, leaseMS)
+}
+
+func saveIdentity(d durable, path string, rn queue.Runner, token string, heartbeatMS, leaseMS int64) error {
 	b, _ := json.Marshal(state{rn.ID, token, heartbeatMS, leaseMS})
 	tmp := path + "." + queue.NewID("") + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	if err := d.write(tmp, b); err != nil {
+		os.Remove(tmp)
 		return errors.New("runner: the state file could not be written")
 	}
 	defer os.Remove(tmp)
@@ -518,6 +552,10 @@ func SaveIdentity(path string, rn queue.Runner, token string, heartbeatMS, lease
 		if errors.Is(err, os.ErrExist) {
 			return ErrIdentityThere
 		}
+		return errors.New("runner: the state file could not be written")
+	}
+	if err := d.named(filepath.Dir(path)); err != nil {
+		os.Remove(path) // this call's own link: a try after this one is not told one is there
 		return errors.New("runner: the state file could not be written")
 	}
 	return nil
@@ -570,15 +608,18 @@ func loadState(path string) (state, bool) {
 	return st, true
 }
 
-// saveState writes the state file with mode 0600, by rename, so a crash
-// never leaves half a file.
-func saveState(path string, st state) error {
+// saveState writes the state file with mode 0600, by rename, flushed (durable),
+// so a crash or a power cut never leaves half a file.
+func saveState(d durable, path string, st state) error {
 	b, _ := json.Marshal(st)
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	if err := d.write(tmp, b); err != nil {
 		return errors.New("runner: the state file could not be written")
 	}
 	if err := os.Rename(tmp, path); err != nil {
+		return errors.New("runner: the state file could not be written")
+	}
+	if err := d.named(filepath.Dir(path)); err != nil {
 		return errors.New("runner: the state file could not be written")
 	}
 	return nil
@@ -603,6 +644,7 @@ func (r *Runner) Token() string { return r.token }
 // runner_stopped. A runner that retires (Config.Retire) takes no more jobs and
 // returns once the jobs it took end, as they would have had it not retired.
 func (r *Runner) Run(ctx context.Context) {
+	r.runCtx = ctx
 	// The reports go on while any job runs, and stop with the take loops:
 	// when ctx ends, or once a retiring runner's last job ended.
 	reportCtx, stopReports := context.WithCancel(ctx)
@@ -711,7 +753,7 @@ func (r *Runner) Busy() int { return int(r.busy.Load()) }
 // Away is how long control has not answered the runner: zero while its takes,
 // or a job's calls (await), are answered. A runner that retires takes nothing,
 // so its jobs' calls alone say it.
-func (r *Runner) Away() time.Duration { return r.down.away(time.Now()) }
+func (r *Runner) Away() time.Duration { return r.down.away(clock.Now()) }
 
 // loop takes the jobs of lane, one take at a time, until ctx ends or the
 // runner retires (Config.Retire), and hands each to do: a folder loop runs it
@@ -739,8 +781,9 @@ func (r *Runner) loop(ctx context.Context, lane queue.Lane, do func(queue.Job, q
 		if failed {
 			wait = 0
 		}
-		status, err := call(ctx, r.client(), r.cfg.Queue+"/api/v0/runner/take", r.token,
-			jobs.TakeRequest{WaitMS: wait, Protocol: jobs.ProtocolVersion, Lane: lane}, &t)
+		var no refusal
+		status, err := callErr(ctx, r.client(), r.cfg.Queue+"/api/v0/runner/take", r.token,
+			jobs.TakeRequest{WaitMS: wait, Protocol: jobs.ProtocolVersion, Lane: lane}, &t, &no)
 		failed = ctx.Err() == nil && (err != nil || (status != http.StatusOK && status != http.StatusNoContent))
 		switch {
 		case ctx.Err() != nil:
@@ -748,13 +791,16 @@ func (r *Runner) loop(ctx context.Context, lane queue.Lane, do func(queue.Job, q
 			// given up is taken with no runner, and its lease runs out.
 			return
 		case err != nil || (status != http.StatusOK && status != http.StatusNoContent):
-			wait, grew := r.down.failed(time.Now())
-			if grew {
+			older := err == nil && status/100 != 2 && r.olderControl(ctx, status, "", no.Error) != nil
+			wait, grew := r.down.failed(clock.Now())
+			if grew && !older {
 				r.cfg.Logf("%s", retryLine(r.cfg.Queue, "a take", status, wait))
 			}
 			sleep(takeCtx, wait)
 			continue
-		case r.down.answered():
+		}
+		r.controlFits()
+		if r.down.answered() {
 			r.cfg.Logf("control at %s answers again", r.cfg.Queue)
 			// A report control did not take while it was away (a beat
 			// failed: r.ask, or a probe not yet sent) goes now, on the take
@@ -880,7 +926,8 @@ func (at *attempt) path(op string) string {
 }
 
 // ReasonChangesNotKept: a turn ran in a copy as its runner was updated to one that
-// reads none (keptOfCopy), so what it changed there was not kept.
+// reads none (keptOfCopy), so what it changed there was not kept. It goes in 0.7.9,
+// with keptOfCopy.
 const ReasonChangesNotKept = "changes_not_kept"
 
 // failNotKept makes a finish that would say finished say failed, as changes
@@ -1024,14 +1071,17 @@ func (at *attempt) agentEnded() {
 	}
 }
 
-// post calls the attempt's op on control.
+// post calls the attempt's op on control. The runner's stop does not cut it,
+// but leaves it no longer than a small call has, however large its body: what
+// does not go stays on disk for the next runner (pending.go, outbox.go).
 func (at *attempt) post(ctx context.Context, op string, body, out, errOut any) (int, error) {
 	if c, ok := body.(jobs.AttemptCall); ok {
 		c.Protocol = jobs.ProtocolVersion
 		body = c
 	}
 	renews := op == "heartbeat" || op == "start"
-	call := context.WithoutCancel(ctx)
+	call, uncut := at.r.pastStop(context.WithoutCancel(ctx))
+	defer uncut()
 	if renews {
 		// A call that renews the lease runs out at a third of it, so a reply
 		// held up leaves time to send it again (its loop does) before the
@@ -1056,6 +1106,18 @@ func (r *Runner) renewWithin() time.Duration {
 	return jobs.Lease / 3
 }
 
+// pastStop is ctx, ended a small call's time (the client's own limit, before
+// a body adds to it: callLimit) after the runner is told to stop.
+func (r *Runner) pastStop(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	limit := r.client().Timeout
+	if limit == 0 || r.runCtx == nil {
+		return ctx, cancel
+	}
+	off := context.AfterFunc(r.runCtx, func() { time.AfterFunc(limit, cancel) })
+	return ctx, func() { off(); cancel() }
+}
+
 // gone says control answered that the attempt is no longer current: control
 // decided its end (lease.go), so nothing of it is this runner's to send.
 func (at *attempt) gone() bool {
@@ -1071,7 +1133,7 @@ func (at *attempt) event(kind string, data any) {
 	b, _ := json.Marshal(data)
 	at.mu.Lock()
 	defer at.mu.Unlock()
-	at.pending = append(at.pending, queue.AttemptEvent{Seq: at.next, Time: time.Now().UTC(), Kind: kind, Data: b})
+	at.pending = append(at.pending, queue.AttemptEvent{Seq: at.next, Time: clock.Now().UTC(), Kind: kind, Data: b})
 	at.next++
 }
 
@@ -1474,8 +1536,7 @@ func (r *Runner) work(ctx context.Context, job queue.Job, a queue.Attempt) {
 	// A turn control stamped for a wall this runner cannot build is refused
 	// before its place is made. This only refuses: whether the turn runs in a
 	// wall, and in which shape, is read once its workspace is known (below).
-	// A turn of a copy is refused for that (prepare), whatever the wall.
-	if w := wallOf(job); w != "" && !queue.WorksInCopy(job.Spec, job.Workspace) {
+	if w := wallOf(job); w != "" {
 		if msg, _ := r.wallReading(w); msg != "" {
 			at.finish(ctx, queue.Finish{Status: queue.Failed, Reason: queue.ReasonSetup,
 				Result: mustJSON(queue.Result{Refused: msg, Status: http.StatusServiceUnavailable})})
@@ -1668,7 +1729,7 @@ func (r *Runner) request(ctx context.Context, at *attempt) run.Request {
 		req.Settings, req.RulesError = at.settings, at.rulesErr
 	}
 	if at.agent != nil {
-		req.AgentName, req.AgentDescription, req.Install = at.agent.Name, at.agent.Description, at.agent.Install
+		req.AgentName, req.AgentDescription, req.Install, req.Memory = at.agent.Name, at.agent.Description, at.agent.Install, at.agent.Memory
 	}
 	// The turn's start is in control's record before its child starts: the
 	// child may ask control at once for what control decides by that start (a
@@ -1720,10 +1781,12 @@ func (r *Runner) request(ctx context.Context, at *attempt) run.Request {
 		req.Made = sp.Made
 		req.Harness, req.AgentID, req.Access, req.KeyEnv, req.AgentModel = sp.Harness, sp.AgentID, sp.Access, sp.KeyEnv, sp.AgentModel
 		req.AgentHome = sp.AgentHome == queue.HomeAgent
+		req.AgentLogin = sp.AgentLogin
 	default:
 		req.Harness, req.Folder, req.FolderRef = sp.Harness, at.folder, at.ref
 		req.AgentID, req.Access, req.KeyEnv, req.AgentModel = sp.AgentID, sp.Access, sp.KeyEnv, sp.AgentModel
 		req.AgentHome = sp.AgentHome == queue.HomeAgent
+		req.AgentLogin = sp.AgentLogin
 		// The first turn opens the session the caller created for it.
 		req.NewSession = string(sp.Session)
 		if req.NewSession == "" {
@@ -1754,15 +1817,10 @@ func (r *Runner) request(ctx context.Context, at *attempt) run.Request {
 }
 
 // prepare finds where the job's turn works: its session's scratch, or a folder
-// as it is, its own or its workspace's. A turn of a copy is refused first, by the
-// one rule for it (queue.WorksInCopy): Copy is retired, and such a turn never
-// falls through to the person's folder. Control refuses it as it is asked for, so
-// one that gets here was queued by an older control. It answers why the job
-// cannot run, or nil.
+// as it is, its own or its workspace's. Whether the turn may run there at all is
+// control's to say, as the attempt starts (queue's turnRefusal): one it refuses
+// never gets here (ProtocolVersion, 27). It answers why the job cannot run, or nil.
 func (r *Runner) prepare(at *attempt) *queue.Result {
-	if res := refuseCopy(at.job); res != nil {
-		return res
-	}
 	sp := at.job.Spec
 	// A session with no folder has no workspace, and nothing below is about it.
 	if sp.Scratch != "" {
@@ -1798,7 +1856,7 @@ func (r *Runner) prepare(at *attempt) *queue.Result {
 		if sp.Workspace != "" && !r.controlServesHistory() {
 			if w, ok, err := r.cfg.Store.Workspace(sp.Workspace); err == nil && ok {
 				if w.Mode != store.ModeDirect {
-					return &queue.Result{Refused: queue.CopySessionRetired, Status: http.StatusGone}
+					return &queue.Result{Refused: queue.PlaceNotUsable, Status: http.StatusConflict}
 				}
 				at.folder = w.Folder
 			}
@@ -1817,14 +1875,6 @@ func (r *Runner) prepare(at *attempt) *queue.Result {
 	return r.useFolder(at)
 }
 
-// refuseCopy refuses a turn or a command of a copy (queue.WorksInCopy), or nil.
-func refuseCopy(job queue.Job) *queue.Result {
-	if !queue.WorksInCopy(job.Spec, job.Workspace) {
-		return nil
-	}
-	return &queue.Result{Refused: queue.CopySessionRetired, Status: http.StatusGone}
-}
-
 // workspaceDir is where a session's workspace is on this runner: a folder used
 // as it is, or the path a session made before ids recorded.
 func (r *Runner) workspaceDir(w queue.Workspace) string {
@@ -1838,20 +1888,11 @@ func (r *Runner) workspaceDir(w queue.Workspace) string {
 	return w.Folder
 }
 
-// copyAsFolder refuses a job whose folder is in a copy this runner made, named
-// by its path: AgentBus touches no copy.
-const copyAsFolder = "this folder is in a copy AgentBus made, and Copy is retired, so nothing runs in it and nothing there was changed. " +
-	"Copy what you want to keep to a folder of your own, and start a session there"
-
 // useFolder readies a folder the job uses as it is (Direct): the turn changes
-// it in place, and AgentBus keeps no record of those changes. A folder in a
-// copy this runner made is no folder to work in.
+// it in place, and AgentBus keeps no record of those changes.
 func (r *Runner) useFolder(at *attempt) *queue.Result {
 	if at.folder == "" {
 		return nil // no folder: the engine still runs the turn, or refuses it
-	}
-	if within(r.cfg.Workdir, at.folder) {
-		return &queue.Result{Refused: copyAsFolder, Status: http.StatusGone}
 	}
 	if !r.boxed(at) && r.inScratch(at.folder) {
 		return &queue.Result{Refused: scratchAsFolder, Status: http.StatusForbidden}
@@ -2005,8 +2046,13 @@ func (r *Runner) waitDown(ctx context.Context, status int) bool {
 	if grew {
 		r.cfg.Logf("%s", retryLine(r.cfg.Queue, "a heartbeat", status, wait))
 	}
+	return r.pause(ctx, wait)
+}
+
+// pause waits d by the runner's clock, and says false once ctx ended.
+func (r *Runner) pause(ctx context.Context, d time.Duration) bool {
 	select {
-	case <-r.after(wait):
+	case <-r.after(d):
 		return true
 	case <-ctx.Done():
 		return false
@@ -2049,7 +2095,13 @@ func callErr(ctx context.Context, c *http.Client, u, token string, body, out, er
 	return callLimit(ctx, c, u, token, body, out, errOut, 8<<20)
 }
 
-// callLimit is callErr reading at most limit bytes of the reply.
+// bodyRate is the rate a call's body is given time by, in bytes a second, as
+// control gives it.
+const bodyRate = jobs.BodyRate
+
+// callLimit is callErr reading at most limit bytes of the reply. A body adds
+// the time it needs at bodyRate to c's limit: cut at a small call's, a large
+// one would be sent again from its start, and cut again, for good.
 func callLimit(ctx context.Context, c *http.Client, u, token string, body, out, errOut any, limit int64) (int, error) {
 	method, rd := http.MethodGet, io.Reader(nil)
 	if body != nil {
@@ -2065,6 +2117,11 @@ func callLimit(ctx context.Context, c *http.Client, u, token string, body, out, 
 		// nothing in it (a finish's result holds a command's output).
 		b, _ = redact.Known.HideJSON(b, wireJSON)
 		method, rd = http.MethodPost, bytes.NewReader(b)
+		if c.Timeout > 0 {
+			longer := *c
+			longer.Timeout += time.Duration(len(b)) * time.Second / bodyRate
+			c = &longer
+		}
 	} else if out == nil {
 		method = http.MethodPost // a POST with no body, such as a stop
 	}
@@ -2089,7 +2146,17 @@ func callLimit(ctx context.Context, c *http.Client, u, token string, body, out, 
 		// proxy's 404 to a heartbeat stopped a running turn). A 2xx is
 		// read as it is: no proxy makes one up, and a control before 0.7.2
 		// marks nothing, so its answers still stand.
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		if no, ok := errOut.(*refusal); ok && resp.StatusCode == http.StatusBadRequest {
+			// A control before 0.7.2 that speaks an older protocol, known by
+			// its own words.
+			if json.Unmarshal(b, no) == nil {
+				if _, ok := jobs.ControlProtocol(no.Error); ok {
+					return resp.StatusCode, nil
+				}
+			}
+			*no = refusal{}
+		}
 		if resp.StatusCode == http.StatusRequestEntityTooLarge {
 			// One status is read, for one purpose: a proxy with a body
 			// limit (nginx's default is 1 MB) answers 413 for good, so the
@@ -2098,6 +2165,13 @@ func callLimit(ctx context.Context, c *http.Client, u, token string, body, out, 
 			return 0, errTooLarge
 		}
 		return 0, errNotControl
+	}
+	if resp.StatusCode == http.StatusRequestTimeout {
+		// Control's own 408 (jobs, whole): it did not get the whole call, so
+		// nothing decided it, and it is as one never answered. A proxy's is
+		// no answer already (above).
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		return 0, errTimedOut
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 	if err != nil {

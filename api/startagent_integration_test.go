@@ -11,6 +11,7 @@ import (
 
 	"github.com/staysup/agentbus/event"
 	"github.com/staysup/agentbus/jobs"
+	"github.com/staysup/agentbus/packages/packagestest"
 	"github.com/staysup/agentbus/queue"
 	"github.com/staysup/agentbus/store"
 )
@@ -20,7 +21,8 @@ func startAgentEnv(t *testing.T) (e *env, dir string, lead, worker SavedAgent) {
 	t.Helper()
 	e, dir = askEnv(t)
 	withAgents(t, e)
-	lead = saveAgent(t, e, "POST", "/api/v0/agents", `{"name":"Lead","harness":"claude","access":"subscription","mode":"direct","box":"none"}`)
+	// In the person's setup, as askModeEnv's lead is.
+	lead = saveAgent(t, e, "POST", "/api/v0/agents", packagestest.Agent(`{"name":"Lead","harness":"claude","access":"subscription","mode":"direct","box":"none","home":"person"}`))
 	worker = saveWorker(t, e, `{"name":"Worker","harness":"claude","access":"subscription","mode":"direct"}`)
 	return e, dir, lead, worker
 }
@@ -114,8 +116,8 @@ func TestStartAgentOfACopyAgentMakesNothing(t *testing.T) {
 	tok := tokenOf(t, dir, "root")
 	before := workspacesMade(t, e)
 	_, _, _, failed := startAgent(t, e, tok, 1, map[string]any{"agent": string(worker.ID), "prompt": "quick"})
-	if want := queue.CopyAgentRetired("Worker"); !strings.Contains(failed, "410") || !strings.Contains(failed, quoted(want)) {
-		t.Fatalf("start_agent of a Copy agent: %q, want 410 with %q", failed, want)
+	if want := queue.AgentNotForFolders("Worker"); !strings.Contains(failed, "409") || !strings.Contains(failed, quoted(want)) {
+		t.Fatalf("start_agent of a Copy agent: %q, want 409 with %q", failed, want)
 	}
 	if after := workspacesMade(t, e); after != before {
 		t.Fatalf("a refused start_agent made %d workspaces", after-before)

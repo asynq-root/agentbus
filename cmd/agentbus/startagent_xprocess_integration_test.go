@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/staysup/agentbus/packages/packagestest"
 	"github.com/staysup/agentbus/queue"
 )
 
@@ -22,11 +23,11 @@ func startAgentEnv(t *testing.T, workerMode string) (x *xproc, st turnStart, wor
 	x = startServer(t, "claude")
 	save := func(name, mode string) string {
 		t.Helper()
-		agentBody := map[string]any{"name": name, "harness": "claude", "access": "subscription", "mode": mode}
+		agentBody := map[string]any{"home": "person", "name": name, "harness": "claude", "access": "subscription", "mode": mode}
 		if agentBody["mode"] == "copy" {
 			return x.saveCopyAgent(agentBody) // saved before Copy was retired
 		}
-		code, raw := x.post("/api/v0/agents", agentBody)
+		code, raw := x.post("/api/v0/agents", packagestest.Fields(agentBody))
 		var a struct {
 			ID string `json:"id"`
 		}
@@ -62,7 +63,7 @@ func TestXProcStartAgentRunsInANewCopyAndReportsBack(t *testing.T) {
 	waitFor(t, "the start_agent answer", func() bool { var err error; b, err = os.ReadFile(out); return err == nil && len(b) > 0 })
 	// The words as they reach the tool's answer, quoted twice over: the part
 	// after the agent's name.
-	_, want, _ := strings.Cut(queue.CopyAgentRetired("Worker"), `"Worker"`)
+	_, want, _ := strings.Cut(queue.AgentNotForFolders("Worker"), `"Worker"`)
 	if !strings.Contains(string(b), `"isError":true`) || !strings.Contains(string(b), want) {
 		t.Fatalf("start_agent of a Copy worker on a folder: %s, want a refusal with %q", b, want)
 	}

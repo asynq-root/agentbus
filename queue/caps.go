@@ -166,11 +166,13 @@ const MaxFolders = 1000
 var (
 	ConnectorShape = regexp.MustCompile(`^con_[0-9a-f]{16}$`)
 	FolderRefShape = regexp.MustCompile(`^fld_[0-9a-f]{16}$`)
-	labelShape     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`)
+	labelShape     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}(@[A-Za-z0-9][A-Za-z0-9.+-]{0,63})?$`)
 )
 
-// LabelOK says a label is 1 to 64 of A-Z, a-z, 0-9 and . _ : -, starting with a
-// letter or digit.
+// LabelOK says a label is a name, 1 to 64 of A-Z, a-z, 0-9 and . _ : -,
+// starting with a letter or digit, optionally followed by @ and a version, 1
+// to 64 of A-Z, a-z, 0-9 and . + -, starting with a letter or digit, such as
+// claude@2.1.358. One shape for a runner's -labels, a job's and the API's.
 func LabelOK(l string) bool { return labelShape.MatchString(l) }
 
 // Check says what is wrong with c, or "".
@@ -234,16 +236,19 @@ const RunnerFresh = time.Minute
 // machine, with every label it asks for) does, or this runner has not
 // reported yet, any runner may take it, and its engine refuses it with how
 // to install the program, as on one machine. A job of a known session goes
-// to its copy's machine whatever it reports.
-const harnessTake = `(j.session IS NOT NULL AND EXISTS (SELECT 1 FROM copies s WHERE s.id = COALESCE(NULLIF(json_extract(j.spec, '$.workspace'), ''), j.session) AND s.team = j.team))
+// to its copy's machine whatever it reports. A turn whose agent has needs is
+// placed by them alone, its harness among them (needsTake): two rules could
+// each want the machine the other refuses, and the turn would wait for good.
+var harnessTake = `(j.session IS NOT NULL AND EXISTS (SELECT 1 FROM copies s WHERE s.id = COALESCE(NULLIF(json_extract(j.spec, '$.workspace'), ''), j.session) AND s.team = j.team))
 	OR COALESCE(json_extract(j.spec, '$.agent'), '') = ''
 	OR json_extract(r.caps, '$.clis') IS NULL
+	OR EXISTS (SELECT 1 FROM ` + agentNeeds + `)
 	OR EXISTS (SELECT 1 FROM json_each(r.caps, '$.clis') h
 		WHERE json_extract(h.value, '$.name') = json_extract(j.spec, '$.agent') AND json_extract(h.value, '$.installed'))
 	OR NOT EXISTS (SELECT 1 FROM runners o, json_each(o.caps, '$.clis') h WHERE o.team = j.team AND o.seen >= ? AND o.removed IS NULL
 		AND json_extract(h.value, '$.name') = json_extract(j.spec, '$.agent') AND json_extract(h.value, '$.installed')
 		AND (COALESCE(json_extract(j.spec, '$.machine'), '') = '' OR json_extract(j.spec, '$.machine') = json_extract(o.caps, '$.machine'))
-		AND NOT EXISTS (SELECT 1 FROM json_each(j.spec, '$.labels') l WHERE l.value NOT IN (SELECT value FROM json_each(o.labels))))`
+		AND NOT EXISTS (SELECT 1 FROM json_each(j.spec, '$.labels') l WHERE NOT ` + hasLabel("o", "l.value") + `))`
 
 // machineTake: a job that names a machine (spec.machine) goes to the runner
 // on that machine and no other. A session runs on the machine that holds its
@@ -270,25 +275,18 @@ const FolderCapacity = 4
 // SpaceShape is an old copy's id on its runner: a job id.
 var SpaceShape = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
 
-// inCopy says a turn job is one of a copy (or a worktree) an older build queued:
-// it asks for the wall, and is refused before it runs (WorksInCopy).
-const inCopy = `(COALESCE(json_extract(j.spec, '$.isolate'), 0) != 0
-	OR COALESCE(json_extract(j.spec, '$.repo'), '') != '' OR COALESCE(json_extract(j.spec, '$.repo_ref'), '') != '')`
-
-// boxInPlace says a turn job runs in the box in the folder as it is: not in a
-// copy, and it does not ask for no box (NoBox). A job that says nothing of the
-// box is one.
+// boxInPlace says a turn job runs in the box: it does not ask for no box (NoBox).
+// A job that says nothing of the box is one.
 // A turn in a boxed scratch is one whatever it asks (NoBox).
-var boxInPlace = `(j.kind = 'turn' AND NOT ` + inCopy + ` AND (COALESCE(json_extract(j.spec, '$.agent_box'), '') != '` + policy.BoxNone + `' OR ` + scratchBoxed("j") + `))`
+var boxInPlace = `(j.kind = 'turn' AND (COALESCE(json_extract(j.spec, '$.agent_box'), '') != '` + policy.BoxNone + `' OR ` + scratchBoxed("j") + `))`
 
-// wallOf is the wall a job's turn runs in, from the job itself: the Copy wall
-// for every turn in a copy, and for a turn in the box in the folder as it is:
-// the rule create stamps as spec.wall (WallOf). It is read
+// wallOf is the wall a job's turn runs in, from the job itself: the one wall for
+// every turn in the box: the rule create stamps as spec.wall (WallOf). It is read
 // from the job's own fields, never the stamp, so a job queued before the stamp
 // existed (by a build before 0.6.9, then taken again after a lapsed attempt,
 // or found again by an idempotent retry) needs the wall all the same (found
 // in review 2026-11-28).
-var wallOf = `(CASE WHEN ` + boxInPlace + ` OR j.kind = 'turn' AND ` + inCopy + ` THEN '` + WallCopy + `' ELSE '' END)`
+var wallOf = `(CASE WHEN ` + boxInPlace + ` THEN '` + WallCopy + `' ELSE '' END)`
 
 // wallTake: a job whose turn runs in a wall (wallOf) goes to a runner whose
 // last wall probe lists that level. When no runner that could take the job
@@ -309,11 +307,18 @@ var wallTake = wallOf + ` = ''
 		WHERE o.team = j.team AND o.seen >= ? AND o.removed IS NULL AND l.value = ` + wallOf + `
 		AND (NOT ` + boxInPlace + ` OR COALESCE(json_extract(o.caps, '$.wall.in_place'), 0) != 0)
 		AND (COALESCE(json_extract(j.spec, '$.machine'), '') = '' OR json_extract(j.spec, '$.machine') = json_extract(o.caps, '$.machine'))
-		AND NOT EXISTS (SELECT 1 FROM json_each(j.spec, '$.labels') x WHERE x.value NOT IN (SELECT value FROM json_each(o.labels))))))`
+		AND NOT EXISTS (SELECT 1 FROM json_each(j.spec, '$.labels') x WHERE NOT ` + hasLabel("o", "x.value") + `))))`
 
 // labelsTake: a job with labels goes only to a runner with every one.
-const labelsTake = `NOT EXISTS (SELECT 1 FROM json_each(j.spec, '$.labels') l
-	WHERE l.value NOT IN (SELECT value FROM json_each(r.labels)))`
+var labelsTake = `NOT EXISTS (SELECT 1 FROM json_each(j.spec, '$.labels') l WHERE NOT ` + hasLabel("r", "l.value") + `)`
+
+// hasLabel is, in SQL, that the runners row named r holds the label v: its
+// runner's -labels gave it, or it is set on the row's machine through the API
+// (labels.go). Exact strings: a version in a label is matched as written.
+func hasLabel(r, v string) string {
+	return `(` + v + ` IN (SELECT value FROM json_each(` + r + `.labels)) OR ` + v + ` IN (SELECT ml.label FROM machine_labels ml
+		WHERE ml.team = ` + r + `.team AND ml.removed IS NULL AND ml.machine = ` + machineColOf(r) + `))`
+}
 
 // Folders is every folder the team's runners report, by runner, newest
 // report first: control keeps no list of its own (DESIGN_0_6_11 3.1a). A
@@ -413,8 +418,10 @@ func (q *Queue) MachineSeen(team, machine string) (bool, error) {
 }
 
 // Runners is every runner of the team not removed, newest seen first.
-func (q *Queue) Runners(team string) ([]Runner, error) {
-	rows, err := q.db.Query(`SELECT `+runnerCols+` FROM runners WHERE team = ? AND removed IS NULL ORDER BY seen DESC, id`, team)
+func (q *Queue) Runners(team string) ([]Runner, error) { return runnersOf(q.db, team) }
+
+func runnersOf(db reader, team string) ([]Runner, error) {
+	rows, err := db.Query(`SELECT `+runnerCols+` FROM runners WHERE team = ? AND removed IS NULL ORDER BY seen DESC, id`, team)
 	if err != nil {
 		return nil, fmt.Errorf("queue: read runners: %w", err)
 	}

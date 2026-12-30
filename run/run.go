@@ -405,7 +405,9 @@ func (e *Engine) unusable(agent, reason string, err error) *Refusal {
 		return refuse(http.StatusInternalServerError, "the settings could not be read, so the turn did not start")
 	}
 	e.cfg.Logf("run.refused agent=%s reason=%s error=%q", agent, reason, se.Why)
-	return refuse(http.StatusBadRequest, se.Where+" cannot be used, so the turn did not start: "+se.Why+". "+se.Fix+", and send the turn again.")
+	return refuse(http.StatusBadRequest, event.Named(se.Why, "the runner's log says why", func(why string) string {
+		return se.Where + " cannot be used, so the turn did not start: " + why + ". " + se.Fix + ", and send the turn again."
+	}))
 }
 
 var storeFailed = refuse(http.StatusInternalServerError, "the store could not be read or written")
@@ -439,7 +441,7 @@ type Request struct {
 	// Made: AgentBus made Session (POST /api/v0/sessions), as control's
 	// record says (queue.Spec.Made). The engine builds such a session's
 	// context from its own record. One it did not make, first seen from a
-	// terminal, continues only by its vendor's resume id (notMade).
+	// terminal, continues only by its vendor's resume id (NotMade).
 	Made bool
 	// NewSession is the id of a new session; empty picks one.
 	NewSession string
@@ -506,6 +508,19 @@ type Request struct {
 	// tool's own login (OwnLogin) it runs on the login in that home, or does
 	// not start (setUpAgentHome). False runs it in the person's config.
 	AgentHome bool
+	// AgentLogin is the login of an agent whose home is its own, made from
+	// 0.7.8 on (harness.AgentLoginMachine, AgentLoginHome or
+	// AgentLoginNone; queue.Spec.AgentLogin). Such a home holds nothing of
+	// the person's: no home_files go in, a claude turn loads no MCP server
+	// but the tool server (harness.Turn.OnlyTools), and its Memory is written
+	// there. On machine the tool uses the machine's login with its config in
+	// the home; on none every store it could find a login in points into the
+	// home. Empty: an agent saved before, run as before.
+	AgentLogin string
+	// Memory are the agent's memory files (jobs.TurnAgent.Memory), path to
+	// text, written into its home under the tool's config folder when
+	// AgentLogin is set (homefiles.WriteTexts).
+	Memory map[string]string
 	// Origin, when set, is stored on turn.started: who started the turn
 	// when the person did not.
 	Origin *event.Origin
@@ -597,6 +612,14 @@ func (t *Turn) Done() <-chan struct{} { return t.done }
 // Ended is how the turn ended. Read it after Done.
 func (t *Turn) Ended() Ended { <-t.done; return t.end }
 
+// homeFilesWhy is why a turn whose home_files could not be copied (why, which
+// names the entry) did not start.
+func homeFilesWhy(why string) string {
+	return event.Named(why, "a home_files entry cannot be used, and its path is too long to show here", func(why string) string {
+		return why + ", so the turn did not start. Fix it on this runner, or change Home files in the cockpit's Settings."
+	})
+}
+
 // missingAgent is the fixed reply when agent's program is not on the service's
 // PATH. The program has the agent's name. install is how to install it, or ""
 // for the harness's own hint.
@@ -604,7 +627,9 @@ func missingAgent(agent, install string) string {
 	cannot := "agent " + agent + " cannot start: the program " + agent + " is not on the service's PATH. "
 	running := " If it is installed, start agentbus from a shell where " + agent + " runs."
 	if install != "" {
-		return cannot + install + running
+		return event.Named(install, "Its package says how to install it (GET /api/v0/packages).", func(install string) string {
+			return cannot + install + running
+		})
 	}
 	product := ""
 	if h, ok := harness.Get(agent); ok {
@@ -692,7 +717,7 @@ func (e *Engine) Start(req Request) (*Turn, error) {
 	}
 	return e.start(turn{harness: req.Harness, folder: req.Folder, continuity: continuity, context: context, folderRef: req.FolderRef, workspace: req.Workspace, walled: req.Boxed, boxedScratch: req.BoxedScratch, scratch: req.Scratch, wallNoSockets: req.WallNoSockets, cache: req.Cache, session: id, id: req.Turn,
 		model: model, prompt: req.Prompt, key: req.IdempotencyKey,
-		agentID: req.AgentID, agentName: req.AgentName, agentDescription: req.AgentDescription, install: req.Install, agentHome: req.AgentHome, access: req.Access, keyEnv: req.KeyEnv, origin: req.Origin, note: req.Note, root: req.Root, depth: req.Depth,
+		agentID: req.AgentID, agentName: req.AgentName, agentDescription: req.AgentDescription, install: req.Install, agentHome: req.AgentHome, agentLogin: req.AgentLogin, memory: req.Memory, access: req.Access, keyEnv: req.KeyEnv, origin: req.Origin, note: req.Note, root: req.Root, depth: req.Depth,
 		token: req.Token, apiURL: req.APIURL, standIn: req.StandIn, ownLogin: req.OwnLogin, signin: req.Signin, recorded: req.Recorded, toolNames: req.ToolNames,
 		settings: req.Settings, rulesErr: req.RulesError})
 }
@@ -774,7 +799,7 @@ func (e *Engine) next(req Request) (*Turn, error) {
 		// so. It ends failed with the reason instead, whoever sent it (the
 		// person, or a delivered result). This is the one place that
 		// decides it (store.Session.Resumable shows the same rule).
-		return fail(refuse(http.StatusConflict, notMade))
+		return fail(refuse(http.StatusConflict, NotMade))
 	} else if agent != c.Harness || (continuity == ByReplay && !(replayLayout(agent, access) && replayLayout(c.Harness, c.Access))) {
 		if continuity, context, err = e.asText(session, len(req.Prompt), transcriptHead, false); err != nil {
 			return fail(readFailed(err))
@@ -824,7 +849,9 @@ func (e *Engine) next(req Request) (*Turn, error) {
 				}
 				said = true
 			default:
-				return fail(refuse(http.StatusConflict, "this session cannot be continued from here: "+plan.Refused))
+				return fail(refuse(http.StatusConflict, event.Named(plan.Refused, "its newest turn's history cannot be read yet", func(why string) string {
+					return "this session cannot be continued from here: " + why
+				})))
 			}
 		}
 	}
@@ -917,7 +944,7 @@ func (e *Engine) next(req Request) (*Turn, error) {
 	// turn's own fresh process. When it cannot carry on, the turn gets the
 	// earlier turns as text: AgentBus builds a turn's context from its own
 	// record. Only a session AgentBus made gets here with no resume_id
-	// (notMade, above); one seen only through the gateway names no agent
+	// (NotMade, above); one seen only through the gateway names no agent
 	// and is refused above too.
 	if continuity == ByResume {
 		used := false
@@ -935,13 +962,14 @@ func (e *Engine) next(req Request) (*Turn, error) {
 	// The session decides its folder. One sent that differs is refused,
 	// never quietly replaced.
 	if req.Folder != "" && filepath.Clean(req.Folder) != filepath.Clean(c.Folder) {
-		return fail(refuse(http.StatusBadRequest, "folder is not this session's folder "+strconv.Quote(c.Folder)+
-			"; leave folder out to use the session's"))
+		return fail(refuse(http.StatusBadRequest, event.Named(" "+strconv.Quote(c.Folder), "", func(folder string) string {
+			return "folder is not this session's folder" + folder + "; leave folder out to use the session's"
+		})))
 	}
 	t := turn{next: true, harness: agent, folder: c.Folder, folderRef: c.FolderRef, workspace: req.Workspace, walled: req.Boxed, boxedScratch: req.BoxedScratch, scratch: req.Scratch, wallNoSockets: req.WallNoSockets, cache: req.Cache, session: session, id: req.Turn, resumeID: c.ResumeID, replayFrom: from,
 		recoveredFrom: recovered, recoveredWhy: recoveredWhy, continuity: continuity, model: model,
 		prompt: req.Prompt, context: context, key: req.IdempotencyKey,
-		agentID: agentID, agentName: req.AgentName, agentDescription: req.AgentDescription, install: req.Install, agentHome: req.AgentHome, access: access, keyEnv: keyEnv, origin: req.Origin, note: req.Note, root: req.Root, depth: req.Depth,
+		agentID: agentID, agentName: req.AgentName, agentDescription: req.AgentDescription, install: req.Install, agentHome: req.AgentHome, agentLogin: req.AgentLogin, memory: req.Memory, access: access, keyEnv: keyEnv, origin: req.Origin, note: req.Note, root: req.Root, depth: req.Depth,
 		token: req.Token, apiURL: req.APIURL, standIn: req.StandIn, ownLogin: req.OwnLogin, signin: req.Signin, recorded: req.Recorded, toolNames: req.ToolNames,
 		settings: req.Settings, rulesErr: req.RulesError}
 	if said && continuity == ByTranscript {
@@ -1040,10 +1068,10 @@ func replayLayout(agent, access string) bool {
 // TurnRunning is the refusal of a turn sent to a session whose turn runs.
 const TurnRunning = "a turn is already running in this session"
 
-// notMade is the reason a turn of a session AgentBus did not make (first seen
+// NotMade is the reason a turn of a session AgentBus did not make (first seen
 // from a terminal) ends failed when its agent gave it no resume id: nothing
-// can carry its conversation on.
-const notMade = "this session cannot be continued from here: it was started from a terminal, not by AgentBus, " +
+// can carry its conversation on. The API shows it on such a session too.
+const NotMade = "this session cannot be continued from here: it was started from a terminal, not by AgentBus, " +
 	"and its agent gave it no resume id, so the turn would start with no history. Start a new session to go on"
 
 // notMadeInBox is the same for a turn in the box whose agent keeps no session
@@ -1072,15 +1100,17 @@ type turn struct {
 	continuity               string // a next turn: ByReplay or ByResume; empty for a first
 	model                    string
 	prompt                   string
-	context                  string      // put before prompt: the earlier turns as text (ByTranscript)
-	key                      string      // the caller's idempotency key, or ""
-	agentID                  ids.AgentID // the saved agent
-	agentName                string      // its name (Request.AgentName)
-	agentDescription         string      // its description (Request.AgentDescription)
-	install                  string      // how to install its harness (Request.Install)
-	agentHome                bool        // its harness runs in the agent's own home (Request.AgentHome)
-	access                   string      // how it reaches its model
-	keyEnv                   string      // for openrouter: the name of the key's variable
+	context                  string            // put before prompt: the earlier turns as text (ByTranscript)
+	key                      string            // the caller's idempotency key, or ""
+	agentID                  ids.AgentID       // the saved agent
+	agentName                string            // its name (Request.AgentName)
+	agentDescription         string            // its description (Request.AgentDescription)
+	install                  string            // how to install its harness (Request.Install)
+	agentHome                bool              // its harness runs in the agent's own home (Request.AgentHome)
+	agentLogin               string            // that home's login, for an agent made from 0.7.8 on (Request.AgentLogin)
+	memory                   map[string]string // its memory files (Request.Memory)
+	access                   string            // how it reaches its model
+	keyEnv                   string            // for openrouter: the name of the key's variable
 	origin                   *event.Origin
 	note                     func(text string) // Request.Note
 	missing, missingWhy      string            // the earlier turn whose history it lacks, and why (history.missing)
@@ -1303,21 +1333,33 @@ func (e *Engine) start(t turn) (*Turn, error) {
 		turnTemp = tmp
 		turnTempMade()
 	}
+	var homeWritten []string
 	if t.agentHome && !noModel {
-		set := e.setUpAgentHome(t.agentID, h, cmd.Env, t.ownLogin, perm.HomeFiles)
+		set := e.setUpAgentHome(t.agentID, h, cmd.Env, homeTurn{ownLogin: t.ownLogin, login: t.agentLogin, memory: t.memory, wire: wireVars(l)}, perm.HomeFiles)
 		switch {
 		case set.why != "":
 			e.cfg.Logf("run.refused agent=%s reason=agent_home", t.harness)
 			return nil, refuse(http.StatusInternalServerError, set.why)
+		case set.memoryWhy != "":
+			e.cfg.Logf("run.refused agent=%s reason=agent_memory", t.harness)
+			return nil, refuse(http.StatusInternalServerError, set.memoryWhy)
 		case set.signInWhy != "":
 			e.cfg.Logf("run.refused agent=%s reason=home_not_signed_in", t.harness)
 			return nil, refuse(http.StatusBadRequest, set.signInWhy)
 		case set.grantsWhy != "":
 			e.cfg.Logf("run.refused agent=%s reason=home_files", t.harness)
-			return nil, refuse(http.StatusBadRequest, set.grantsWhy+", so the turn did not start. Fix it on this runner, or change Home files in the cockpit's Settings.")
+			return nil, refuse(http.StatusBadRequest, homeFilesWhy(set.grantsWhy))
 		}
 		cmd.Env, agentHomeMoved, agentHome = set.env, set.moved, set.dir
+		homeWritten = set.written
+		for _, p := range set.written {
+			e.cfg.Logf("run.memory_written agent=%s path=%q", t.agentID, p)
+		}
 	}
+	// A home made from 0.7.8 on holds nothing of the person's: the folder's
+	// own files (CLAUDE.md, .claude/) still load, but no MCP server but the
+	// tool server, none of a project's .mcp.json (harness.Turn.OnlyTools).
+	builtHome := agentHome != "" && t.agentLogin != ""
 	// Where the tool keeps its models cache for this turn: the session's own
 	// home, the agent's, or the real home of a turn on its tool's own login.
 	// Empty reads none after the turn (readModels).
@@ -1342,7 +1384,7 @@ func (e *Engine) start(t turn) (*Turn, error) {
 	}
 	if why != "" {
 		e.cfg.Logf("run.refused agent=%s reason=home_files", t.harness)
-		return nil, refuse(http.StatusBadRequest, why+", so the turn did not start. Fix it on this runner, or change Home files in the cockpit's Settings.")
+		return nil, refuse(http.StatusBadRequest, homeFilesWhy(why))
 	}
 	// The tool server, for a harness that takes it, named harness.ToolServer.
 	// Control decides each call by the key the turn acts with. A turn control
@@ -1409,9 +1451,14 @@ func (e *Engine) start(t turn) (*Turn, error) {
 		text := ToolServerInstructions
 		added = append(added, event.Added{Kind: event.AddedMCPInstructions, Bytes: len(text), Text: text})
 	}
-	w, why := writesFor(h, t.folder, e.cfg.Protect)
+	w, noLimits, why := limitsFor(h, t.folder, e.cfg.Protect, t.agentLogin, t.walled, os.Geteuid() == 0)
 	if why != "" {
 		e.cfg.Logf("run.edit session=%s turn=%s left_out=%s", t.session, t.id, why)
+	}
+	if t.agentLogin != "" && !t.walled && !noLimits {
+		// A new agent that keeps its harness's limits: the folder holds AgentBus's
+		// data, or the harness will not start as root without them.
+		e.cfg.Logf("run.limits session=%s turn=%s on=true root=%v", t.session, t.id, os.Geteuid() == 0)
 	}
 	// A harness with no model runs its prompt as a command line: its own
 	// prompt alone, never the earlier conversation (t.context) ahead of it.
@@ -1420,7 +1467,7 @@ func (e *Engine) start(t turn) (*Turn, error) {
 		prompt = t.prompt
 	}
 	spec := turnSpec(hint, t.resumeID, t.model, w, prompt)
-	spec.Access = t.access
+	spec.Access, spec.NoLimits = t.access, noLimits
 	// The box: every process of the turn runs in one wall AgentBus builds
 	// (package wall), so the harness's own sandbox is off (Turn.InWall): one
 	// Seatbelt profile cannot hold a second (macOS), and a nested bwrap
@@ -1524,7 +1571,10 @@ func (e *Engine) start(t turn) (*Turn, error) {
 	// The person's own MCP servers in the turn's home: every turn loads them
 	// now that read-only is retired (harness.Turn.OwnServers). Names only,
 	// in the service log.
-	spec.OwnServers = harness.OwnServers(h, cmd.Env, agentHome)
+	spec.OnlyTools = builtHome
+	if !builtHome {
+		spec.OwnServers = harness.OwnServers(h, cmd.Env, agentHome)
+	}
 	if len(spec.OwnServers) > 0 {
 		e.cfg.Logf("run.own_servers session=%s turn=%s names=%q", t.session, t.id, strings.Join(spec.OwnServers, ","))
 	}
@@ -1578,8 +1628,19 @@ func (e *Engine) start(t turn) (*Turn, error) {
 	// A turn on its agent home's own login carries the harness's Pin after
 	// the wire's arguments, before its own (harness.HomeLogin): codex's file
 	// storage, set where the agent's config cannot change it.
-	all := append([]string{}, l.Args...)
-	if t.ownLogin && agentHome != "" {
+	// A turn on a key in a home made from 0.7.8 on carries the key home's
+	// pins before the wire's arguments, so the wire's own values win where
+	// both set one (harness.KeyHomeCommand). On the machine's login the
+	// credential pins go after, as a home login's do.
+	var all []string
+	if builtHome && !t.ownLogin {
+		all = append(all, harness.KeyHomeCommand(h.Info(), agentHome, wireVars(l))...)
+	}
+	all = append(all, l.Args...)
+	switch {
+	case t.ownLogin && agentHome != "" && homeLoginOf(t.agentLogin) == machineLogin:
+		all = append(all, harness.MachineLoginCommand(h.Info(), agentHome, nil)...)
+	case t.ownLogin && agentHome != "":
 		all = append(all, harness.HomeCommand(h.Info(), agentHome, nil)...)
 	}
 	all = append(all, args...)
@@ -1691,7 +1752,7 @@ func (e *Engine) start(t turn) (*Turn, error) {
 	// folder, and a store that cannot write starts nothing.
 	if _, _, err := e.cfg.Store.Append(event.Event{ID: newEventID(), Kind: event.RunStarted,
 		Time: e.cfg.Now().UTC(), Session: t.session, Turn: t.id, Hold: holdID, Harness: t.harness, Folder: t.folder, FolderRef: t.folderRef,
-		AgentID: t.agentID, Access: t.access, KeyEnv: t.keyEnv, Model: t.model, Continuity: runContinuity, OwnLogin: t.ownLogin, SessionHome: inWallHome, AgentHome: agentHomeID(agentHome, t.agentID), Origin: t.origin}); err != nil {
+		AgentID: t.agentID, Access: t.access, KeyEnv: t.keyEnv, Model: t.model, Continuity: runContinuity, OwnLogin: t.ownLogin, SessionHome: inWallHome, AgentHome: agentHomeID(agentHome, t.agentID), Login: builtLogin(builtHome, t.agentLogin, t.ownLogin), HomeWritten: homeWritten, Origin: t.origin}); err != nil {
 		return nil, storeFailed
 	}
 	// run.started is stored, so on any failure below the hold must close,
@@ -1912,25 +1973,44 @@ func (e *Engine) start(t turn) (*Turn, error) {
 			// stderr may hold nothing (claude) or a line that is not the
 			// reason (codex's "Reading additional input from stdin...").
 			line, said := errorReason(b, cut, code, hide...)
-			if r := resultReason(ids.Failed(), hide...); r != "" {
-				line, said = r, true
+			// whole is all the agent said of it, for the tail, when that is
+			// more than the line: the error end on its stdout, which no tail
+			// holds, is cut to the line's bound (claude's result with
+			// is_error, 2026-12-30).
+			whole := line
+			if r, all := resultReason(ids.Failed(), hide...); r != "" {
+				line, whole, said = r, all, true
 			}
 			// A sign-in that ran out says what to do by how the turn ran
 			// (signInRanOut), in AgentBus's words; else a known failure's
-			// plain words, else the agent's own line.
-			if why = signInRanOut(h.Info(), line, runnerName, t.walled, t.ownLogin, agentHome); why == "" {
-				if why = h.Info().Plain(line); said && why == line {
-					whose = &event.ErrorOf{Author: event.ErrorTurn} // not the plain words put in its place
+			// plain words, else the agent's own line. Our words take the
+			// place of a line the agent wrote on its stdout, which no tail
+			// holds: it is kept there.
+			//
+			// note is what is known of the kernel's memory killer while it ran: how
+			// many it stopped in the runner's cgroup, not whose. It goes after the
+			// reason, but into the tail beside a login that ran out: that is why the
+			// turn failed, and the two are too long for one line.
+			note := memoryNote(killsBefore, killsAfter, killsKnown && killsKnownAfter)
+			if ranOut := signInRanOut(h.Info(), line, runnerName, t.walled, t.ownLogin, agentHome != "" && homeLoginOf(t.agentLogin) == ownHomeLogin); ranOut != "" {
+				if why = ranOut; said {
+					tail = tailWith(tail, whole)
 				}
+				if note != "" {
+					tail = tailWith(tail, note)
+				}
+			} else {
+				plain := h.Info().Plain(line)
+				if said && plain == line {
+					whose = &event.ErrorOf{Author: event.ErrorTurn} // not the plain words put in its place
+					if whole != line {
+						tail = tailWith(tail, whole) // the rest of the line, cut there
+					}
+				} else if said {
+					tail = tailWith(tail, whole)
+				}
+				why = withMemoryNote(plain, note)
 			}
-			// Our words take the place of a line the agent wrote on its
-			// stdout, which no tail holds: it is kept there.
-			if said && why != line {
-				tail = tailWith(tail, line)
-			}
-			// What is known of the kernel's memory killer while it ran: how
-			// many it stopped in the runner's cgroup, not whose.
-			why = withMemoryNote(why, memoryNote(killsBefore, killsAfter, killsKnown && killsKnownAfter))
 		}
 		// A harness with no model: its result is the end of its output, kept
 		// on its run.ended so the record holds what it printed (a person's
@@ -2245,7 +2325,8 @@ const noWall = "this turn runs in a wall, and this runner cannot build one now"
 //     (harness.Harness.Edit) never writes through a command;
 //   - a harness with its own sandbox (Info.OwnSandbox, codex in a Direct
 //     folder) runs the turn's commands in it, and a command would run outside
-//     it. In AgentBus's wall that sandbox is off (Turn.InWall).
+//     it. In AgentBus's wall, and for a new agent with no box, that sandbox is
+//     off (Turn.LimitsOff).
 //
 // A Copy turn's wall is no reason here: the turn.started records it
 // (event.Wall), and control runs that turn's command only as a turn that is
@@ -2255,7 +2336,7 @@ func commandLimit(h harness.Harness, t harness.Turn) string {
 	switch {
 	case len(t.Writes.Edit) == 0:
 		return "your turn runs read-only in its folder, and a command could write"
-	case h.Info().OwnSandbox && !t.InWall:
+	case h.Info().OwnSandbox && !t.LimitsOff():
 		return h.Info().Label + " runs your commands in its own sandbox (read-only or workspace-write)"
 	}
 	return ""

@@ -299,7 +299,7 @@ func (w *world) runs() []fakeRun {
 
 func (w *world) create(t *testing.T, spec queue.Spec) queue.Job {
 	t.Helper()
-	if spec.Folder == "" && spec.Repo == "" && spec.Session == "" {
+	if spec.Folder == "" && spec.Session == "" {
 		spec.Folder = w.folder
 	}
 	j, _, err := w.q.Create(queue.DefaultTeam, queue.KindTurn, "", spec, queue.Links{})
@@ -313,7 +313,7 @@ func (w *world) create(t *testing.T, spec queue.Spec) queue.Job {
 // session of the tree person is the root of (queue/lanes.go).
 func (w *world) createAsked(t *testing.T, spec queue.Spec) queue.Job {
 	t.Helper()
-	if spec.Folder == "" && spec.Repo == "" && spec.Session == "" {
+	if spec.Folder == "" && spec.Session == "" {
 		spec.Folder = w.folder
 	}
 	j, _, err := w.q.CreateTurnLinked(queue.DefaultTeam, "", spec,
@@ -631,7 +631,8 @@ func TestEnrollRefusesOlderControl(t *testing.T) {
 }
 
 // A saved identity (a restart, or agentbus login) checks control on the
-// heartbeat path too: a 0.6 runner refuses a pre-0.6 control it heartbeats to.
+// heartbeat path too: a 0.6 runner does not start on a pre-0.6 control it
+// heartbeats to. It says so and waits (oldcontrol.go), here until it is stopped.
 func TestSavedIdentityRefusesOlderControl(t *testing.T) {
 	dir := t.TempDir()
 	st, err := store.Open(filepath.Join(dir, "events.db"))
@@ -657,18 +658,25 @@ func TestSavedIdentityRefusesOlderControl(t *testing.T) {
 	if err := SaveIdentity(stateFile, rn, tok, int64(50), int64(2000)); err != nil {
 		t.Fatal(err)
 	}
-	// Control before 0.6 (sends no version): the heartbeat succeeds, then the
-	// runner refuses.
+	// Control before 0.6 (sends no version): the heartbeat succeeds, and the
+	// runner does not start.
 	s, err := jobs.New(jobs.Config{Queue: q, TurnKeys: jobs.TurnKeysOf(mainTok), EnrollToken: enrollTok, Version: ""})
 	if err != nil {
 		t.Fatal(err)
 	}
 	plane := httptest.NewServer(s)
 	defer plane.Close()
-	_, err = Enroll(context.Background(), Config{Queue: plane.URL, EnrollToken: enrollTok, Name: "saved",
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	said := ""
+	_, err = Enroll(ctx, Config{Queue: plane.URL, EnrollToken: enrollTok, Name: "saved",
+		Say:     func(f string, a ...any) { said = fmt.Sprintf(f, a...); stop() },
 		Version: "0.6.0", StateFile: stateFile, Engine: eng, Store: st, Workdir: filepath.Join(dir, "wt")})
 	if err == nil || !strings.Contains(err.Error(), "upgrade control first") {
 		t.Fatalf("a saved-identity runner did not refuse pre-0.6 control: %v", err)
+	}
+	if !strings.Contains(said, "upgrade control first. This runner waits") {
+		t.Fatalf("it said %q, want the line, and that it waits", said)
 	}
 }
 

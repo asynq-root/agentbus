@@ -36,15 +36,17 @@ func TestTheKeyDecidesATurnWithNoBox(t *testing.T) {
 		name string
 		spec policy.Spec
 		line string // "" runs
+		cure string // what the refusal says to change
 	}{
-		{"not narrowed", policy.Spec{}, ""},
-		{"forbid delete", policy.Spec{Forbid: lines("delete")}, ""},
-		{"forbid box", policy.Spec{Forbid: lines("box")}, "forbid box"},
-		{"forbid box on none", policy.Spec{Forbid: []policy.Rule{{Action: "box", On: "Box::none"}}}, "forbid box on Box::none"},
-		{"forbid permissions", policy.Spec{Forbid: lines("permissions")}, "forbid permissions"},
-		{"forbid permissions but box", policy.Spec{Forbid: []policy.Rule{{Action: "permissions", Except: []string{"box"}}}}, ""},
-		{"allow read", policy.Spec{Allow: lines("read")}, "no allow matches"},
-		{"allow read and box", policy.Spec{Allow: append(lines("read"), policy.Rule{Action: "box", On: "Box::none"})}, ""},
+		{"not narrowed", policy.Spec{}, "", ""},
+		{"forbid delete", policy.Spec{Forbid: lines("delete")}, "", ""},
+		{"forbid box", policy.Spec{Forbid: lines("box")}, "forbid box", "Take that line off the key"},
+		{"forbid box on none", policy.Spec{Forbid: []policy.Rule{{Action: "box", On: "Box::none"}}}, "forbid box on Box::none", "Take that line off the key"},
+		{"forbid permissions", policy.Spec{Forbid: lines("permissions")}, "forbid permissions", `Add "except": ["box"] to that line`},
+		{"forbid permissions but box", policy.Spec{Forbid: []policy.Rule{{Action: "permissions", Except: []string{"box"}}}}, "", ""},
+		{"forbid permissions but another", policy.Spec{Forbid: []policy.Rule{{Action: "permissions", Except: []string{"createKey"}}}}, "forbid permissions except createKey", `Add "box" to the except of that line`},
+		{"allow read", policy.Spec{Allow: lines("read")}, "no allow matches", `Add {"action": "box", "on": "Box::none"} to its allow list`},
+		{"allow read and box", policy.Spec{Allow: append(lines("read"), policy.Rule{Action: "box", On: "Box::none"})}, "", ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			q, _ := open(t)
@@ -76,7 +78,7 @@ func TestTheKeyDecidesATurnWithNoBox(t *testing.T) {
 			if strings.Contains(res.Refused, "key_") {
 				t.Errorf("what is kept names the key: %s", res.Refused)
 			}
-			if got.State != Failed || got.Reason != ReasonNoBox || got.Ended == nil || !strings.Contains(res.Refused, "does not allow it: "+c.line+".") {
+			if got.State != Failed || got.Reason != ReasonNoBox || got.Ended == nil || !strings.HasSuffix(res.Refused, "does not allow it: "+c.line+". "+c.cure) {
 				t.Errorf("ended %s %q %q, want failed, with the line %s", got.State, got.Reason, res.Refused, c.line)
 			}
 			if len(got.Attempts) != 1 || got.Attempts[0].State != Failed || got.Attempts[0].Started != nil {
@@ -93,18 +95,16 @@ func TestTheKeyDecidesATurnWithNoBox(t *testing.T) {
 }
 
 // A turn in the box needs no line: under a key with none it runs, boxed, in the
-// folder and in a copy, one whose agent asks for none in a copy too.
+// folder.
 func TestTheBoxNeedsNoLine(t *testing.T) {
 	q, _ := open(t)
 	r := runner(t, q, 5)
 	setLines(t, q, agentKey(t, q, "a_1"), 1, policy.Spec{Forbid: lines("box")})
-	inFolder, inCopy := unboxed("a", "/a"), unboxed("b", "/b")
-	inFolder.AgentBox, inCopy.Isolate = "", true
-	for _, sp := range []Spec{inFolder, inCopy} {
-		makeJob(t, q, sp)
-		if j, err := takeStart(t, q, r); err != nil || j.Spec.Wall != WallCopy {
-			t.Errorf("%s: wall %q, %v; want it started in the Copy wall", sp.Folder, j.Spec.Wall, err)
-		}
+	sp := unboxed("a", "/a")
+	sp.AgentBox = ""
+	makeJob(t, q, sp)
+	if j, err := takeStart(t, q, r); err != nil || j.Spec.Wall != WallCopy {
+		t.Errorf("wall %q, %v; want it started in the wall", j.Spec.Wall, err)
 	}
 }
 
@@ -124,7 +124,11 @@ func TestACommandTakesItsCallersBoxAndKey(t *testing.T) {
 	}
 	open := turn("a_open", func(*Spec) {})
 	boxed := turn("a_boxed", func(sp *Spec) { sp.AgentBox = "" })
-	copied := turn("a_copied", func(sp *Spec) { sp.Isolate = true })
+	// One an earlier release left running in a copy, whose agent asks for no box.
+	copied := turn("a_copied", func(*Spec) {})
+	if _, err := q.db.Exec(`UPDATE jobs SET spec = json_set(spec, '$.isolate', json('true')) WHERE turn = ?`, copied); err != nil {
+		t.Fatal(err)
+	}
 	person, err := q.CreateKey(DefaultTeam, "mine", policy.Spec{}, nil, "h-mine", q.now())
 	if err != nil {
 		t.Fatal(err)
@@ -255,7 +259,7 @@ func TestACommandDoesNoMoreThanItsCallersKey(t *testing.T) {
 func TestWallOfInSQL(t *testing.T) {
 	q, _ := open(t)
 	for _, kind := range []string{KindTurn, KindRemove} {
-		for _, place := range []Spec{{Folder: "/x"}, {Folder: "/x", Isolate: true}, {RepoRef: "fld_0123456789abcdef"},
+		for _, place := range []Spec{{Folder: "/x"},
 			{Scratch: "s_1", Workspace: "s_1"}, {Scratch: "s_1", Workspace: "s_1", ScratchOwn: true}} {
 			for _, box := range []string{"", "none", "None", "other"} {
 				sp := place
@@ -272,9 +276,7 @@ func TestWallOfInSQL(t *testing.T) {
 				}
 				sp.ScratchBoxed = boxed
 				want := WallOf(kind, sp)
-				// In place is in the box and in no copy: a scratch is no copy.
-				inCopy := sp.Isolate || sp.Repo != "" || sp.RepoRef != ""
-				if wall != want || inPlace != (want != "" && !inCopy) {
+				if wall != want || inPlace != (want != "") {
 					t.Errorf("%s %s: SQL says wall %q, in place %v; WallOf says %q", kind, b, wall, inPlace, want)
 				}
 			}
@@ -284,7 +286,7 @@ func TestWallOfInSQL(t *testing.T) {
 
 // A runner of an older build runs every turn in the folder as it is with no
 // wall, so it is never handed one that has the box, not even to refuse it. It
-// takes the turns it runs rightly: one with no box, and one in a copy. A runner
+// takes the turn it runs rightly, one with no box. A runner
 // of this build that can build no wall takes the boxed one, and refuses it.
 func TestAnOlderRunnerGetsNoBoxedTurnInTheFolder(t *testing.T) {
 	q, _ := open(t)
@@ -292,13 +294,9 @@ func TestAnOlderRunnerGetsNoBoxedTurnInTheFolder(t *testing.T) {
 	boxed := unboxed("boxed", "/boxed")
 	boxed.AgentBox = ""
 	waits := makeJob(t, q, boxed)
-	copied := unboxed("copy", "/copy")
-	copied.Isolate = true
-	for _, sp := range []Spec{unboxed("none", "/none"), copied} {
-		want := makeJob(t, q, sp)
-		if j, _, ok, err := q.Take(old.ID, lease, LaneInteractive); err != nil || !ok || j.ID != want.ID {
-			t.Fatalf("the older runner took %q %v %v, want the %s turn", j.ID, ok, err, sp.Prompt)
-		}
+	want := makeJob(t, q, unboxed("none", "/none"))
+	if j, _, ok, err := q.Take(old.ID, lease, LaneInteractive); err != nil || !ok || j.ID != want.ID {
+		t.Fatalf("the older runner took %q %v %v, want the turn with no box", j.ID, ok, err)
 	}
 	if j, _, ok, _ := q.Take(old.ID, lease, LaneInteractive); ok {
 		t.Fatalf("the older runner took %s, a boxed turn in the folder", j.Spec.Prompt)

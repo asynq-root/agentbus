@@ -70,7 +70,6 @@ import (
 	"github.com/staysup/agentbus/logfile"
 	"github.com/staysup/agentbus/models"
 	"github.com/staysup/agentbus/packages"
-	"github.com/staysup/agentbus/policy"
 	"github.com/staysup/agentbus/queue"
 	"github.com/staysup/agentbus/redact"
 	"github.com/staysup/agentbus/replay"
@@ -877,7 +876,6 @@ func start(c config) (*service, error) {
 		if skew := c.clockSkew; skew > 0 {
 			fr.SetClock(func() time.Time { return time.Now().Add(skew) })
 		}
-		fr.CopiesIn(copiesIn(c.work))
 		for _, f := range c.folders {
 			if _, err := fr.Register(f); err != nil {
 				st.Close()
@@ -1155,7 +1153,7 @@ func start(c config) (*service, error) {
 		// Every walled turn runs in a wall (package wall) that writes only its
 		// own folders and each agent CLI's state, and hides the runner's
 		// state/ whole, and each folder it was told to hide (-hide: up's
-		// control data folder). What a turn uses (its copy, temp, cache,
+		// control data folder). What a turn uses (its scratch, cache,
 		// home) is in work/, where it reads only its own. The person's
 		// folders (folders.json) are on no list: they are shown, and the
 		// allow-list refuses them as it refuses all else.
@@ -1688,7 +1686,7 @@ func (s *service) startRunner(c config, self, enrollToken string, svcLog *logfil
 	var saidSocketsClosed atomic.Bool
 	cfg := runner.Config{Queue: self, EnrollToken: enrollToken, Name: name,
 		Version: build(debug.ReadBuildInfo()).Version,
-		Engine:  s.eng, Store: s.store, Logf: svcLog.Printf, Labels: c.labels,
+		Engine:  s.eng, Store: s.store, Logf: svcLog.Printf, Say: c.logf, Labels: c.labels,
 		LookPath: c.lookPath, Environ: c.environ,
 		Wall: func(ctx context.Context) wall.Result {
 			w := probeWall(ctx, c.lookPath, c.environ())
@@ -1733,6 +1731,10 @@ func (s *service) startRunner(c config, self, enrollToken string, svcLog *logfil
 	}
 	cfg.Folders, cfg.UserHome = s.folders, c.userHome
 	rn, err := runner.Enroll(ctx, cfg)
+	var old *runner.OldControl
+	if errors.As(err, &old) {
+		return fail(old) // the whole line, as it is
+	}
 	if err != nil {
 		return fail(fmt.Errorf("the runner could not enroll with %s: %w", self, err))
 	}
@@ -1812,7 +1814,7 @@ func (s *service) deliverTo(session string) (queue.DeliverTo, bool, error) {
 	if err != nil || !ok {
 		return queue.DeliverTo{}, false, err
 	}
-	return queue.DeliverTo{Workspace: w.ID, FolderRef: w.FolderRef, Machine: w.Machine, Isolate: w.Mode == store.ModeCopy}, true, nil
+	return queue.DeliverTo{Workspace: w.ID, FolderRef: w.FolderRef, Machine: w.Machine}, true, nil
 }
 
 // deliveredAgent is the agent a delivered result's turn runs on
@@ -1820,9 +1822,6 @@ func (s *service) deliverTo(session string) (queue.DeliverTo, bool, error) {
 func (s *service) deliveredAgent(session ids.SessionID, asking queue.Spec) (queue.Spec, string, error) {
 	return sessionAgentOf(s.store, s.saved)(session, asking)
 }
-
-// unboxedUnderCopy is why a turn AgentBus would queue itself does not run.
-const unboxedUnderCopy = "the session's agent runs with no box (box: none), and a turn that works in a copy asked for this session, so the result was not delivered"
 
 // sessionAgentOf reads the agent a turn control makes in a session runs on
 // (a delivered result, a turn that continues one whose vendor could not be
@@ -1863,15 +1862,6 @@ func sessionAgentOf(st *store.Store, saved *agents.Store) queue.AgentOf {
 		if no := queue.ModeRefusal(queue.KindTurn, where); !found && no != nil {
 			return queue.Spec{}, no.Why, nil
 		}
-		// Nor does a turn below a copy run with no box in scratch, as when it is
-		// asked for (api, mayAskUnboxed): the agent may have changed since.
-		if asking.Scratch != "" && ag.Box == policy.BoxNone {
-			if under, err := st.UnderCopy(string(session)); err != nil {
-				return queue.Spec{}, "", err
-			} else if under {
-				return queue.Spec{}, unboxedUnderCopy, nil
-			}
-		}
 		// A command line is no agent's and gives the session none; deliver
 		// refuses it (noAgentToHear).
 		if h, ok := harness.Get(ag.Harness); !found && ok && !h.Info().NoModel {
@@ -1883,7 +1873,7 @@ func sessionAgentOf(st *store.Store, saved *agents.Store) queue.AgentOf {
 				return sessionAgentOf(st, saved)(session, asking)
 			}
 		}
-		return queue.Spec{Harness: ag.Harness, AgentID: ag.ID, Access: ag.Access, KeyEnv: ag.KeyEnv, AgentModel: ag.Model, AgentMode: ag.Mode, AgentBox: ag.Box, AgentHome: ag.Home, AgentName: ag.Name}, "", nil
+		return api.AgentSpec(ag), "", nil
 	}
 }
 

@@ -53,8 +53,13 @@ If a turn of S still works, the reply may say `"steer":"offered"`: that turn may
 note, and the turn id you got is 404 unless the message runs as a turn after all. Read `/api/v0/sessions/S/messages/{message}` to see where it is.
 
 `timeout_minutes` (1 to 240) limits the turn. Without it, a turn an agent asks for has 180, and one a key
-asks for has no limit. No agent fits: `/api/v0/packages?kind=agent` lists ready-made ones, and
-`POST /api/v0/agents` makes one.
+asks for has no limit. No agent fits: `/api/v0/packages?kind=agent` lists ready-made ones. A new agent
+is always made from one, or from a package of your own, its text in `file` in place of `from`:
+
+```
+call_api POST /api/v0/agents
+{"from":{"package":"claude"},"name":"Helper"}
+```
 
 ## Follow it
 
@@ -137,8 +142,9 @@ absent): it runs until it ends, is stopped or reaches that limit.
 In a session with no folder, the session's next turn waits for a command: keep it short there.
 `/api/v0/turns/T/processes` lists what still runs.
 
-Inside a turn: you run in the box, a wall around your processes, unless your agent has `box` `none` and its
-key allows `{"action":"box","on":"Box::none"}`. Your shell has no AgentBus program: use the tools.
+Inside a turn: your agent's `box` says whether you run in the box, a wall around your processes. `none` is no
+box, as a new agent has. Absent is the box, which goes in 0.7.9. An agent you make while you run in the box
+has the box too. Your shell has no AgentBus program: use the tools.
 
 ## Policy and refusals
 

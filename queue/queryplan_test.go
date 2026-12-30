@@ -118,6 +118,7 @@ func TestTurnListQueueReadsUseTheirIndexes(t *testing.T) {
 		args              []any
 	}{
 		{"JobsByTurns", jobsByTurnsSQL(strings.Repeat(",?", 200)[1:]), "SEARCH jobs USING INDEX jobs_turn (turn=?)", page},
+		{"JobsByID", jobsByIDSQL(strings.Repeat(",?", 200)[1:]), "SEARCH jobs USING INDEX sqlite_autoindex_jobs_1 (id=?)", page},
 		{"Waiting", waitingSQL, "SEARCH jobs USING INDEX jobs_queue (team=? AND state=?)", []any{DefaultTeam, MaxQueued}},
 	} {
 		rows, err := q.db.Query("EXPLAIN QUERY PLAN "+c.query, c.args...)
@@ -180,7 +181,7 @@ func TestFixedMachinesUseTheirIndexes(t *testing.T) {
 // every close).
 func TestEndClosedUsesItsIndex(t *testing.T) {
 	q, _ := open(t)
-	rows, err := q.db.Query("EXPLAIN QUERY PLAN "+endClosedSQL, Failed, ReasonSetup, "{}", 1, 1, DefaultTeam, "job_x")
+	rows, err := q.db.Query("EXPLAIN QUERY PLAN "+endClosedSQL, Failed, ReasonSetup, "why", false, "", 1, 1, DefaultTeam, "job_x")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,15 +283,11 @@ func TestScansOfNamesEveryAlias(t *testing.T) {
 	}
 }
 
-// A removal's look for first turns runs in the write transaction that hands the
+// A removal's look for waiting turns runs in the write transaction that hands the
 // removal out: it reads the workspace's jobs, never every job there was.
-func TestFirstAskedReadsOnlyItsWorkspace(t *testing.T) {
+func TestTurnWaitsReadsOnlyItsWorkspace(t *testing.T) {
 	q, _ := open(t)
-	plan := planOf(t, q, firstAskedSQL, DefaultTeam, "ws", 5)
-	if !strings.Contains(plan, "SEARCH j USING INDEX jobs_workspace (team=? AND <expr>=? AND kind=?)") || !strings.Contains(plan, "(team=? AND session=? AND kind=?)") || strings.Contains(plan, "SCAN") {
-		t.Errorf("the plan:\n%s", plan)
-	}
-	plan = planOf(t, q, turnWaitsSQL, DefaultTeam, "ws", 5, "s")
+	plan := planOf(t, q, turnWaitsSQL, DefaultTeam, "ws", 5, "s")
 	if !strings.Contains(plan, "SEARCH j USING INDEX jobs_workspace (team=? AND <expr>=? AND kind=?)") || strings.Contains(plan, "SCAN") {
 		t.Errorf("the plan of the turns that wait:\n%s", plan)
 	}

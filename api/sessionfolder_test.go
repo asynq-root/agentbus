@@ -11,6 +11,7 @@ import (
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/staysup/agentbus/event"
 	"github.com/staysup/agentbus/ids"
+	"github.com/staysup/agentbus/packages/packagestest"
 	"github.com/staysup/agentbus/queue"
 	"github.com/staysup/agentbus/store"
 )
@@ -41,7 +42,7 @@ func TestSessionFromFolderTakesAgentsMode(t *testing.T) {
 	e := newJobsEnv(t)
 	withAgents(t, e)
 	copier := saveCopyAgent(t, e, `{"name":"Copier","harness":"claude","access":"subscription","mode":"copy"}`)
-	direct := saveAgent(t, e, "POST", "/api/v0/agents", `{"name":"Direct","harness":"claude","access":"subscription","mode":"direct","box":"none"}`)
+	direct := saveAgent(t, e, "POST", "/api/v0/agents", packagestest.Agent(`{"name":"Direct","harness":"claude","access":"subscription","mode":"direct","box":"none"}`))
 	ref, machine := e.folderRef(t, t.TempDir())
 	of := func(agent ids.AgentID) string {
 		return fmt.Sprintf(`{"agent":%q,"folder_ref":%q,"machine":%q}`, agent, ref, machine)
@@ -53,8 +54,8 @@ func TestSessionFromFolderTakesAgentsMode(t *testing.T) {
 		sessions, workspaces := countKindAPI(t, e, event.SessionCreated), countKindAPI(t, e, event.WorkspaceCreated)
 		for range 2 {
 			code, _, raw := folderSession(t, e, of(copier.ID))
-			if code != http.StatusGone || !strings.Contains(raw, quoted(queue.CopyAgentRetired("Copier"))) {
-				t.Fatalf("%d %s, want 410 with the Copy agent's words", code, raw)
+			if code != http.StatusConflict || !strings.Contains(raw, quoted(queue.AgentNotForFolders("Copier"))) {
+				t.Fatalf("%d %s, want 409 with the Copy agent's words", code, raw)
 			}
 		}
 		if s, w := countKindAPI(t, e, event.SessionCreated), countKindAPI(t, e, event.WorkspaceCreated); s != sessions || w != workspaces {
@@ -105,8 +106,8 @@ func TestSessionNamingWiderWorkspaceRefused(t *testing.T) {
 	wider := e.makeWorkspace(t, ref, machine, false) // the folder as it is
 	sessions, workspaces := countKindAPI(t, e, event.SessionCreated), countKindAPI(t, e, event.WorkspaceCreated)
 	code, _, raw := folderSession(t, e, fmt.Sprintf(`{"workspace":%q,"agent":%q}`, wider, copier.ID))
-	if code != http.StatusGone || !strings.Contains(raw, quoted(queue.CopyAgentRetired("Copier"))) {
-		t.Fatalf("a copy agent's session in a direct workspace: %d %s, want 410", code, raw)
+	if code != http.StatusConflict || !strings.Contains(raw, quoted(queue.AgentNotForFolders("Copier"))) {
+		t.Fatalf("a copy agent's session in a direct workspace: %d %s, want 409", code, raw)
 	}
 	if s, w := countKindAPI(t, e, event.SessionCreated), countKindAPI(t, e, event.WorkspaceCreated); s != sessions || w != workspaces {
 		t.Fatalf("a refused session recorded %d sessions and %d workspaces, was %d and %d", s, w, sessions, workspaces)
@@ -134,13 +135,13 @@ func TestSessionFromFolderRefusedLeavesItsKey(t *testing.T) {
 	ref, machine := e.folderRef(t, t.TempDir())
 	body := fmt.Sprintf(`{"agent":%q,"folder_ref":%q,"machine":%q,"idempotency_key":"k-1"}`, copier.ID, ref, machine)
 	sessions, workspaces := countKindAPI(t, e, event.SessionCreated), countKindAPI(t, e, event.WorkspaceCreated)
-	if code, _, raw := folderSession(t, e, body); code != http.StatusGone || !strings.Contains(raw, "Make a new agent from Packages") {
-		t.Fatalf("a Copy agent on a folder: %d %s, want 410", code, raw)
+	if code, _, raw := folderSession(t, e, body); code != http.StatusConflict || !strings.Contains(raw, "Make a new agent from Packages") {
+		t.Fatalf("a Copy agent on a folder: %d %s, want 409", code, raw)
 	}
 	if s, w := countKindAPI(t, e, event.SessionCreated), countKindAPI(t, e, event.WorkspaceCreated); s != sessions || w != workspaces {
 		t.Fatalf("the refusal recorded %d sessions and %d workspaces", s-sessions, w-workspaces)
 	}
-	lead := saveAgent(t, e, "POST", "/api/v0/agents", `{"name":"Lead","harness":"claude","access":"subscription","mode":"direct"}`)
+	lead := saveAgent(t, e, "POST", "/api/v0/agents", packagestest.Agent(`{"name":"Lead","harness":"claude","access":"subscription","mode":"direct"}`))
 	body = strings.Replace(body, string(copier.ID), string(lead.ID), 1)
 	_, one, raw1 := folderSession(t, e, body)
 	_, two, raw2 := folderSession(t, e, body)
@@ -154,7 +155,7 @@ func TestSessionFromFolderRefusedLeavesItsKey(t *testing.T) {
 		t.Fatalf("its workspace %+v, want the folder itself", ws)
 	}
 	// The same key with another agent is another request.
-	other := saveAgent(t, e, "POST", "/api/v0/agents", `{"name":"Other","harness":"claude","access":"subscription","mode":"direct"}`)
+	other := saveAgent(t, e, "POST", "/api/v0/agents", packagestest.Agent(`{"name":"Other","harness":"claude","access":"subscription","mode":"direct"}`))
 	if code, _, raw := folderSession(t, e, fmt.Sprintf(`{"agent":%q,"folder_ref":%q,"machine":%q,"idempotency_key":"k-1"}`, other.ID, ref, machine)); code != http.StatusConflict {
 		t.Fatalf("the key with another agent: %d %s, want 409", code, raw)
 	}

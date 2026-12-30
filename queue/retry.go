@@ -308,16 +308,18 @@ func (q *Queue) continueTurn(tx *sql.Tx, j Job, now time.Time) (string, error) {
 		// An agent of box: asker keeps the box that ask gave it, and never
 		// leaves one: no turn asks for a retry, so who asked is read off the
 		// turn it continues.
+		box := spec.AgentBox
 		if as.AgentBox != policy.BoxAsker {
-			spec.AgentBox = as.AgentBox
-		} else if spec.AgentBox != "" {
+			box = as.AgentBox
+		} else if box != "" {
 			asked := j.Links
 			asked.Retry = nil
-			if spec.AgentBox, err = askedBox(tx, j.Team, as, asked); err != nil {
+			if box, err = askedBox(tx, j.Team, as, asked); err != nil {
 				return "", err
 			}
 		}
-		spec.Harness, spec.AgentID, spec.Access, spec.KeyEnv, spec.AgentModel, spec.AgentMode, spec.AgentHome = as.Harness, as.AgentID, as.Access, as.KeyEnv, as.AgentModel, as.AgentMode, as.AgentHome
+		spec.RunsOn(as)
+		spec.AgentBox = box
 	}
 	// A session whose agent is shell (a command session) runs prompts as
 	// command lines: the go-on prompt is none, and a command line runs only
@@ -326,8 +328,8 @@ func (q *Queue) continueTurn(tx *sql.Tx, j Job, now time.Time) (string, error) {
 		return ReasonUnreachable, nil
 	}
 	// The go-on turn is held to what every turn is (turnRefusal), as it is now:
-	// one in a copy, or on an agent narrowed since, gives no try.
-	if no, err := turnRefusal(tx, j.Team, KindTurn, spec, ids.SessionID(session)); err != nil {
+	// one where no turn runs, or on an agent narrowed since, gives no try.
+	if no, err := q.turnRefusal(tx, j.Team, KindTurn, spec, ids.SessionID(session)); err != nil {
 		return "", err
 	} else if no != nil {
 		return ReasonUnreachable, nil

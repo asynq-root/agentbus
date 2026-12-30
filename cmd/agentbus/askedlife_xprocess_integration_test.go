@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/staysup/agentbus/event"
+	"github.com/staysup/agentbus/packages/packagestest"
 	"github.com/staysup/agentbus/queue"
 )
 
@@ -27,11 +28,11 @@ func askedEnv(t *testing.T, folder, asked string, more ...string) (x *xproc, lea
 	x = startServer(t, "claude")
 	save := func(name, mode string) string {
 		t.Helper()
-		agentBody := map[string]any{"name": name, "harness": "claude", "access": "subscription", "mode": mode}
+		agentBody := map[string]any{"home": "person", "name": name, "harness": "claude", "access": "subscription", "mode": mode}
 		if agentBody["mode"] == "copy" {
 			return x.saveCopyAgent(agentBody) // saved before Copy was retired
 		}
-		code, raw := x.post("/api/v0/agents", agentBody)
+		code, raw := x.post("/api/v0/agents", packagestest.Fields(agentBody))
 		var a struct {
 			ID string `json:"id"`
 		}
@@ -136,7 +137,7 @@ func TestXProcAskOfACopyWorkerOnAFolderIsRefused(t *testing.T) {
 		}
 		return false
 	})
-	want := queue.CopyAgentRetired("Worker")
+	want := queue.AgentNotForFolders("Worker")
 	if r.State != "failed" || len(r.Steps) != 1 || r.Steps[0].Turn != "" || !strings.Contains(r.Steps[0].Error+r.Error, want) {
 		t.Fatalf("the run: %+v, want failed with %q and no turn", r, want)
 	}

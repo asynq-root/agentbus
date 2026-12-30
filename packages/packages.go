@@ -77,6 +77,10 @@ var NameShape = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 // the registry repository.
 const SourceBuiltin = "builtin"
 
+// SourceFile is the source of a package whose text came with the create that
+// used it (File). It is in no Set, whatever its name.
+const SourceFile = "file"
+
 // Package is one package. Source is set by control, never by its writer.
 type Package struct {
 	Package     string            `json:"package" doc:"The package's name: a lowercase letter, then up to 63 lowercase letters, digits and underscores. Unique within its kind. The file name in the registry repository, such as agents/founder.yaml."`
@@ -87,7 +91,7 @@ type Package struct {
 	Inputs      *Inputs           `json:"inputs,omitempty" doc:"What the caller may or must give when adding it, as with on the create call: a JSON Schema object of string properties. For a tool or an automation: its arguments, of any JSON type. Absent: it takes none."`
 	Uses        []string          `json:"uses,omitempty" doc:"Other things it expects, each as kind/name, such as tool/ask_agent. Facts for the person: nothing is added or granted by them."`
 	Needs       *Needs            `json:"needs,omitempty" doc:"For an agent, an integration or an automation: what it needs to work. secret (an integration's) and runner each say how a person meets them, and policy (an agent's) is the lines an agent made from the package gets on its key. agents and integrations (an automation's) name those its steps use. An unmet need stops no add. Another field is refused."`
-	Spec        map[string]any    `json:"spec,omitempty" doc:"Every kind but a tool and an automation: the body of its kind's create request. For an agent: name, description (the agent's role), harness, access, model and mode, each a string or $inputs.<name>, which the input's value takes the place of. For an integration: name (the package's own), title, mcp (endpoint, headers, tools: each tool's name with its kind, tool:read, tool:send or tool:delete; repository; auth), http (endpoint, auth, user, paths) and git (endpoint, user), each value as it is: it takes no inputs, so its addresses are the package's. For a policy: allow, forbid and budget, each rule an action (a level, an operation's name or tool:<level>) with optionally on (a resource, Type::name) and except, where on and an except entry may be $inputs.<name>. No other expression, and no field that could hold a secret: key_env too is the caller's to send, and an integration's secret is set in control's store."`
+	Spec        map[string]any    `json:"spec,omitempty" doc:"Every kind but a tool and an automation: the body of its kind's create request. For an agent: name, description (the agent's role), harness, access, model and mode, each a string or $inputs.<name>, which the input's value takes the place of; and memory, the agent's memory files, each path (ending in .md, below the tool's config folder in the agent's home, such as CLAUDE.md) to its text, as it is, with no $inputs: at most 20 files and 64 KiB. For an integration: name (the package's own), title, mcp (endpoint, headers, tools: each tool's name with its kind, tool:read, tool:send or tool:delete; repository; auth), http (endpoint, auth, user, paths) and git (endpoint, user), each value as it is: it takes no inputs, so its addresses are the package's. For a policy: allow, forbid and budget, each rule an action (a level, an operation's name or tool:<level>) with optionally on (a resource, Type::name) and except, where on and an except entry may be $inputs.<name>. No other expression, and no field that could hold a secret: key_env too is the caller's to send, and an integration's secret is set in control's store."`
 	Call        *Call             `json:"call,omitempty" doc:"A tool's, in place of spec: the one call on this API it makes, with its caller's own key. The call's own answer is the tool's."`
 	On          *AutomationStarts `json:"on,omitempty" doc:"An automation's: what starts it."`
 	Steps       []AutomationStep  `json:"steps,omitempty" doc:"An automation's: 1 to 20 steps. Each starts once the steps it needs have ended completed: those its needs names, or the one written before it."`
@@ -184,6 +188,23 @@ func Parse(data []byte) (Package, error) {
 	// so nothing in it may look like a secret, read as a value or not.
 	if line := secretLine(data); line > 0 {
 		return Package{}, refuse("", "line %d looks like it holds a secret (a key, a token or a password); a package holds none, in a comment neither", line)
+	}
+	return p, nil
+}
+
+// File reads the package of kind that a create sends as text, by the check of
+// every package (Parse). Every kind's create that takes file reads it here.
+func File(text, kind string) (Package, *Refusal) {
+	p, err := Parse([]byte(text))
+	if err != nil {
+		var bad *Refusal
+		if !errors.As(err, &bad) {
+			bad = refuse("", "the file cannot be read")
+		}
+		return p, bad
+	}
+	if p.Kind != kind {
+		return p, refuse("kind", "must be %s; a package of another kind is added at that kind's own route", kind)
 	}
 	return p, nil
 }

@@ -6,6 +6,7 @@ package api
 
 import (
 	"net/http"
+	"strconv"
 
 	"github.com/staysup/agentbus/integration"
 	"github.com/staysup/agentbus/jobs"
@@ -26,6 +27,7 @@ func jobsRoute(a *API, w http.ResponseWriter, r *http.Request, _ string) {
 var (
 	staleReply    = ok(http.StatusConflict, jobs.JobError{}, "The attempt is no longer current (stale is true): stop its work. Or, for events, a gap: send from next.")
 	noAttempt     = fail(http.StatusNotFound, "No such attempt for this runner token, or this service keeps no job queue.")
+	cutOff        = fail(http.StatusRequestTimeout, "The call was cut off, or took over 6 minutes to arrive. Nothing was decided: send it again.")
 	noRunnerToken = fail(http.StatusUnauthorized, "A runner's token is required.")
 )
 
@@ -45,7 +47,7 @@ var runnerRoutes = []route{
 		summary: "Register a runner",
 		doc: "Add the built-in runner of agentbus up, with the enrollment token that agentbus up makes at each start, keeps in memory and never writes. The token adds one runner: once a runner has enrolled with it, every enroll is refused (401) until agentbus up makes a new one, which it does at each start of its runner. Every other machine joins by agentbus join (POST /api/v0/runner/login). " +
 			"An enroll whose machine id names a machine with a runner seen in the last minute is refused (409) and adds nothing; a machine moves to a new runner while its runner is there only by agentbus join, which the person approves. " +
-			"The body is the runner's name, labels, capacity, protocol (control takes 13 to 20; a runner of another gets 400) and capabilities: its machine's id (machine: con_ and 16 hex digits, kept in folders.json in the state folder of the runner's own folder) and its folders, by reference. " +
+			"The body is the runner's name, labels, capacity, protocol (control takes " + strconv.Itoa(jobs.MinProtocol) + " to " + strconv.Itoa(jobs.ProtocolVersion) + "; a runner of another gets 400; one of 26 gets no turn of an agent made from 0.7.8 on, which ends failed saying to update AgentBus there) and capabilities: its machine's id (machine: con_ and 16 hex digits, kept in folders.json in the state folder of the runner's own folder) and its folders, by reference. " +
 			"A capabilities.role is refused (400): agentbus connector was retired in 0.5. The machine's id has one key, machine, here and in a job's spec. " +
 			"The reply holds the runner's own token, this once, control's release, so a runner newer than control refuses to start, and the runner protocol control speaks (protocol), so a runner of 15 knows whether control serves its sessions' history.",
 		body: jobs.EnrollRequest{},
@@ -176,7 +178,7 @@ var runnerRoutes = []route{
 		doc: "Protocol 20: what came of a local call, which ends the turn's wait for it: the server's answer, or failed, one word control has the sentence for. The first answer stands. " +
 			"404: nobody waits for it any more. The body is at most 25 MiB; the text in it, 4 MiB.",
 		body:    jobs.LocalAnswered{},
-		replies: []reply{{status: 204, doc: "Taken.", empty: true}, badRequest, noAttempt, staleReply, storeFailed},
+		replies: []reply{{status: 204, doc: "Taken.", empty: true}, badRequest, cutOff, noAttempt, staleReply, storeFailed},
 		self:    true, serve: jobsRoute},
 	{method: "POST", path: "/api/v0/runner/attempts/{id}/events", op: "addAttemptEvents",
 		idDoc:   "The attempt id, from take. Another shape gets 404.",
@@ -209,7 +211,7 @@ var runnerRoutes = []route{
 			"When a turn's job has ended and the runner's run.ended never arrived, control writes it, unsettled, from the job's result; the record keeps one run.ended per run, so the runner's own, sent first, wins. " +
 			"A record batch answered 5xx three times is given up: the runner's finish goes, and control closes the run whose end it did not get.",
 		body:    jobs.RecordBatch{},
-		replies: []reply{ok(200, jobs.RecordAck{}, "Stored."), badRequest, noAttempt, staleReply, storeFailed},
+		replies: []reply{ok(200, jobs.RecordAck{}, "Stored."), badRequest, cutOff, noAttempt, staleReply, storeFailed},
 		self:    true, serve: jobsRoute},
 	{method: "POST", path: "/api/v0/runner/attempts/{id}/read", op: "readAttemptHistory",
 		idDoc:   "The attempt id, from take. Another shape gets 404.",
@@ -247,6 +249,6 @@ var runnerRoutes = []route{
 			"A job is never finished before its outcome is in the record. Once saved, the finish is the attempt's only one: another with a different result gets 409, and the lease no longer counts. " +
 			"The answer is 200 once the job has ended, however long that takes (control sets no limit; a caller that leaves first gets nothing), and 500 when the record could not be written; the finish is saved either way, so send the same finish again. If control stops in between, it ends the job when it starts again.",
 		body:    jobs.FinishCall{},
-		replies: []reply{ok(200, queue.Job{}, "The job, ended."), badRequest, noAttempt, staleReply, storeFailed},
+		replies: []reply{ok(200, queue.Job{}, "The job, ended."), badRequest, cutOff, noAttempt, staleReply, storeFailed},
 		self:    true, serve: jobsRoute},
 }

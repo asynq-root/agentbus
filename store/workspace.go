@@ -23,7 +23,7 @@ type Workspace struct {
 	Machine   string `json:"machine,omitempty" doc:"The machine that owns the folder (con_ and 16 hex digits). Absent only on a workspace recorded before machines were named."`
 	// Mode is ModeDirect or ModeCopy, from its workspace.created (modeOf). The
 	// place of a scratch has none.
-	Mode string `json:"mode" doc:"The mode. direct: turns run in the person's folder as it is. copy: a workspace from before 0.7.7, whose turns ran in a copy of the folder. Copy is retired, so it takes no more turns. One made as sandbox by a release before 0.7.4 reads as copy."`
+	Mode string `json:"mode" doc:"The mode. direct: turns run in the person's folder as it is. copy: a workspace from before 0.7.7, whose turns ran in a copy of the folder; it takes no more turns. One made as sandbox by a release before 0.7.4 reads as copy."`
 	// Folders are the workspace's folders, in order: one for a workspace made
 	// with one folder (also in Folder and FolderRef, as before), several for
 	// one made with several (Folder and FolderRef then empty, so nothing reads
@@ -113,6 +113,57 @@ func (s *Store) Workspace(id ids.WorkspaceID) (w Workspace, found bool, err erro
 	w.Mode = modeOf(sandbox != 0)
 	w.Created = time.Unix(0, created).UTC()
 	return w, true, nil
+}
+
+// Place is where a session's turns run, as Places reads it: a workspace of Mode, or
+// a scratch, which has none.
+type Place struct {
+	Mode    string
+	Scratch bool
+}
+
+// placesSQL reads each workspace in ?1: the mode of its workspace.created, as
+// Workspace does, and whether a session of that id was made with itself as its place,
+// as ScratchAt does. Each is found by an index the query names: SQLite may else read
+// every workspace.created for each of them.
+const placesSQL = `SELECT w.value,
+	(SELECT COALESCE(json_extract(data, '$.sandbox'), 0) <> 0 FROM events INDEXED BY events_workspace
+		WHERE json_extract(data, '$.workspace') = w.value AND kind = 'workspace.created' ORDER BY seq LIMIT 1),
+	COALESCE((SELECT json_extract(data, '$.workspace') = w.value FROM events INDEXED BY events_session_kind
+		WHERE session = w.value AND kind = 'session.created' ORDER BY seq LIMIT 1), 0)
+	FROM json_each(?1) w`
+
+// Places reads the place each of list is, in one read. One the record holds as
+// neither a workspace nor a scratch is left out.
+func (s *Store) Places(list []ids.WorkspaceID) (map[ids.WorkspaceID]Place, error) {
+	arg, err := json.Marshal(list)
+	if err != nil {
+		return nil, fmt.Errorf("store: read places: %w", err)
+	}
+	rows, err := s.r.Query(placesSQL, string(arg))
+	if err != nil {
+		return nil, fmt.Errorf("store: read places: %w", err)
+	}
+	defer rows.Close()
+	out := map[ids.WorkspaceID]Place{}
+	for rows.Next() {
+		var ws string
+		var sandbox sql.NullBool
+		var own bool
+		if err := rows.Scan(&ws, &sandbox, &own); err != nil {
+			return nil, fmt.Errorf("store: read places: %w", err)
+		}
+		switch {
+		case sandbox.Valid:
+			out[ids.WorkspaceID(ws)] = Place{Mode: modeOf(sandbox.Bool)}
+		case own:
+			out[ids.WorkspaceID(ws)] = Place{Scratch: true}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: read places: %w", err)
+	}
+	return out, nil
 }
 
 // Workspaces lists every workspace, newest first. Low volume: one read per

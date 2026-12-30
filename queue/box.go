@@ -23,8 +23,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
+	"github.com/staysup/agentbus/event"
 	"github.com/staysup/agentbus/harness"
 	"github.com/staysup/agentbus/policy"
 )
@@ -41,7 +43,7 @@ func NoBox(kind string, spec Spec) bool {
 // Fixed wording.
 const (
 	scratchBoxedAgent = "this session's scratch runs everything in the box: it was asked for with scratch: own, and its first agent ran in the box. " +
-		"This agent asks to run with no box (box: none). Put the agent back in the box, or ask it with scratch: own, which gives it an empty scratch of its own where it may run with no box"
+		"This agent runs with no box (box: none). Ask it with scratch: own, for an empty scratch of its own"
 	scratchBoxedOther = "this session's scratch runs everything in the box (it was asked for with scratch: own), and this work runs with no box. " +
 		"Send a command again with run_command, which runs it in the box, or ask for the work with scratch: own, which gives it a scratch of its own"
 )
@@ -128,8 +130,7 @@ func askedBox(db rowReader, team string, spec Spec, l Links) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("queue: read job: %w", err)
 		}
-		var asker Spec
-		if json.Unmarshal([]byte(raw), &asker) != nil || !NoBox(kind, asker) {
+		if !NoBox(kind, readSpec(raw)) {
 			return "", nil
 		}
 	}
@@ -160,24 +161,29 @@ func decideBox(j Job, chain []policy.Link) policy.Decision {
 // the box instead: that would hide the refusal. Its turn.ended is written from
 // the job, as every end no runner sent is (jobs.RecordTurnEnds).
 func refuseBox(tx *sql.Tx, a Attempt, j Job, d policy.Decision, now time.Time) error {
-	why := "the agent asks to run with no box (box: " + policy.BoxNone + "), and its key does not allow it: " + d.Line() +
-		". Change the key's policy, or take the box setting off the agent"
+	const line = "a line of its policy" // in place of one too long to name
+	why := event.Named(d.Line(), line, func(line string) string {
+		return "the agent runs with no box (box: " + policy.BoxNone + "), and its key does not allow it: " + line + ". " + policy.BoxCure(d.Line())
+	})
 	if isCommand(j.Spec) {
-		why = "the command was asked for with no box, and the key it acts with, its caller's, no longer allows that: " + d.Line() + ". Send it again, and it runs in the box"
+		why = event.Named(d.Line(), line, func(line string) string {
+			return "the command was asked for with no box, and the key it acts with, its caller's, no longer allows that: " + line + ". Send it again, and it runs in the box"
+		})
 	}
-	return refuseStart(tx, a, j, why, now)
+	return refuseStart(tx, a, j, ReasonNoBox, http.StatusForbidden, why, now)
 }
 
 // refuseStart ends job j, taken by attempt a and not started, as failed for
-// the box, with why: refuseBox's end, and a boxed scratch's (scratchRefusal).
-func refuseStart(tx *sql.Tx, a Attempt, j Job, why string, now time.Time) error {
-	res, _ := json.Marshal(Result{Refused: why, Status: 403})
+// reason, with why and its status: refuseBox's end, a boxed scratch's
+// (scratchRefusal), and that of a job this version does not run (turnRefusal).
+func refuseStart(tx *sql.Tx, a Attempt, j Job, reason string, status int, why string, now time.Time) error {
+	res, _ := json.Marshal(Result{Refused: why, Status: status})
 	if _, err := tx.Exec(`UPDATE attempts SET state = ?, ended = ?, reason = ?, result = ? WHERE id = ?`,
-		Failed, nanos(now), ReasonNoBox, string(res), a.ID); err != nil {
+		Failed, nanos(now), reason, string(res), a.ID); err != nil {
 		return fmt.Errorf("queue: write attempt: %w", err)
 	}
 	if _, err := tx.Exec(`UPDATE jobs SET state = ?, reason = ?, result = ?, updated = ?, ended = ? WHERE id = ?`,
-		Failed, ReasonNoBox, string(res), nanos(now), nanos(now), j.ID); err != nil {
+		Failed, reason, string(res), nanos(now), nanos(now), j.ID); err != nil {
 		return fmt.Errorf("queue: write job: %w", err)
 	}
 	return committed{ErrStale}

@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/staysup/agentbus/event"
+	"github.com/staysup/agentbus/ids"
+	"github.com/staysup/agentbus/packages/packagestest"
 )
 
 // The agent's own home (DESIGN_packages 16.7 H1, 16.12 tests 6 and 9), with
@@ -20,11 +22,11 @@ import (
 // home ("" sends none), and answers its id.
 func newAgent(t *testing.T, x *xproc, name, mode, home string) string {
 	t.Helper()
-	body := map[string]any{"name": name, "harness": "claude", "access": "subscription", "mode": mode}
+	body := map[string]any{"name": name, "harness": "claude", "access": "subscription", "mode": mode, "box": ""}
 	if home != "" {
 		body["home"] = home
 	}
-	code, raw := x.post("/api/v0/agents", body)
+	code, raw := x.post("/api/v0/agents", packagestest.Fields(body))
 	var ag struct {
 		ID   string `json:"id"`
 		Home string `json:"home"`
@@ -40,6 +42,14 @@ func newAgent(t *testing.T, x *xproc, name, mode, home string) string {
 		t.Fatalf("agent %s reads home %q, want %q", name, ag.Home, want)
 	}
 	return ag.ID
+}
+
+// savedBefore makes the saved agent id one saved before 0.7.8, with no login,
+// as an upgrade finds it (leaveAsEarlier): with home agent, its turns run on
+// a login of its home's own, as they did, and never the machine's.
+func savedBefore(x *xproc, id string) {
+	x.t.Helper()
+	x.leaveAsEarlier(&leftByEarlier{beforeLogin: []ids.AgentID{ids.AgentID(id)}})
 }
 
 // agentTurn runs one Copy turn of agent in a new session of folder, and
@@ -75,8 +85,8 @@ func signInHome(t *testing.T, x *xproc, name, agent string, body map[string]any)
 		t.Fatalf("the first turn of %s: %d %+v", agent, code, st)
 	}
 	x.waitTurnEnd(st.Turn, "failed")
-	if _, why := x.turnOf(st.Turn); !strings.Contains(why, "isn't signed in there") {
-		t.Fatalf("the first turn of %s failed with %q, want its home not signed in", agent, why)
+	if _, why := x.turnOf(st.Turn); !strings.Contains(why, "isn't logged in for this agent on ") {
+		t.Fatalf("the first turn of %s failed with %q, want its home not logged in", agent, why)
 	}
 	g := &homeLoginRig{x: x, runner: name}
 	g.waitHomeLogin(t, agent, "claude", "yes")
@@ -118,9 +128,9 @@ func runAgentHome(t *testing.T, x *xproc, session string) string {
 // 6. Two sessions of one agent whose home is its own see one home, at
 // work/homes/agents/<agent id> of the runner's folder, recorded in
 // state/homes-made/agents/: the second session's turn finds what the first
-// left in the agent's config folder, and claude looks for its login in that
-// home. An agent whose home is the person's runs as before. Closing
-// both sessions leaves the agent's home.
+// left in the agent's config folder, and claude takes the machine's login
+// (an agent made since 0.7.8). An agent whose home is the person's runs as
+// before. Closing both sessions leaves the agent's home.
 func TestXProcAgentHomeIsSharedBySessions(t *testing.T) {
 	t.Parallel()
 	bin := agentbusBinary(t)
@@ -144,7 +154,7 @@ func TestXProcAgentHomeIsSharedBySessions(t *testing.T) {
 	waitAnyWall(t, x)
 
 	own := newAgent(t, x, "Reviewer", "direct", "agent")
-	mine := newAgent(t, x, "Mine", "direct", "")
+	mine := newAgent(t, x, "Mine", "direct", "person")
 	// home is fixed once the agent is made.
 	if code, raw := x.do("PUT", "/api/v0/agents/"+own, map[string]any{"name": "Reviewer", "harness": "claude", "access": "subscription", "home": "person"}); code != 400 {
 		t.Errorf("changing an agent's home: %d %s, want 400", code, raw)
@@ -157,7 +167,6 @@ func TestXProcAgentHomeIsSharedBySessions(t *testing.T) {
 	agentHome := filepath.Join(real, "work", "homes", "agents", own)
 	conf := filepath.Join(agentHome, ".claude")
 
-	signInHome(t, x, "", own, map[string]any{"folder": folder, "agent": own, "prompt": "sign in", "mode": "direct"})
 	first, rep1 := agentTurn(t, x, folder, own, "first", out)
 	second, rep2 := agentTurn(t, x, folder, own, "second", out)
 	if first.Session == second.Session {
@@ -167,8 +176,10 @@ func TestXProcAgentHomeIsSharedBySessions(t *testing.T) {
 		if v, _ := envKV(rep.Env, "CLAUDE_CONFIG_DIR"); v != conf {
 			t.Errorf("session %d: CLAUDE_CONFIG_DIR %q, want the agent's home's %q", i+1, v, conf)
 		}
-		if v, ok := envKV(rep.Env, "CLAUDE_SECURESTORAGE_CONFIG_DIR"); !ok || v != conf {
-			t.Errorf("session %d: CLAUDE_SECURESTORAGE_CONFIG_DIR %q (set %v), want the agent's home's %q", i+1, v, ok, conf)
+		// Made since 0.7.8, it runs on the machine's login: the store
+		// variable set and empty.
+		if v, ok := envKV(rep.Env, "CLAUDE_SECURESTORAGE_CONFIG_DIR"); !ok || v != "" {
+			t.Errorf("session %d: CLAUDE_SECURESTORAGE_CONFIG_DIR %q (set %v), want set and empty", i+1, v, ok)
 		}
 		// HOME stays: only the tool's switch moves.
 		if v, _ := envKV(rep.Env, "HOME"); v == agentHome || strings.HasPrefix(v, real) {
@@ -314,9 +325,6 @@ func TestXProcRealWallAgentHome(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			a := newAgent(t, x, "A "+mode, mode, "agent")
 			b := newAgent(t, x, "B "+mode, mode, "agent")
-			for _, ag := range []string{a, b} {
-				signInHome(t, x, "real", ag, map[string]any{"folder": folder, "agent": ag, "prompt": "sign in", "mode": mode})
-			}
 			if err := os.WriteFile(others, nil, 0o600); err != nil {
 				t.Fatal(err)
 			}

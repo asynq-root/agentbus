@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -28,11 +29,16 @@ func fixed() time.Time { return time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC) }
 type noted struct {
 	*queue.Queue
 	changes []agentrow.Change
+	// before runs as an agent is about to be saved, before its write begins.
+	before func()
 }
 
-func (n *noted) AddAgent(id string, data json.RawMessage, lines policy.Spec, c agentrow.Change) (string, error) {
+func (n *noted) AddAgent(id string, data json.RawMessage, lines policy.Spec, c agentrow.Change, fit agentrow.Fit[policy.Link]) (string, error) {
 	n.changes = append(n.changes, c)
-	return n.Queue.AddAgent(id, data, lines, c)
+	if n.before != nil {
+		n.before()
+	}
+	return n.Queue.AddAgent(id, data, lines, c, fit)
 }
 
 func (n *noted) SetAgent(id string, data json.RawMessage, c agentrow.Change) error {
@@ -199,7 +205,7 @@ func TestAHarnessNameIsNoAgent(t *testing.T) {
 			t.Errorf("a turn naming %s: %+v %v, want ErrNotFound", h, a, err)
 		}
 	}
-	if a, err := s.Resolve("shell"); err != nil || a != (Agent{Harness: "shell", Access: "none"}) {
+	if a, err := s.Resolve("shell"); err != nil || !reflect.DeepEqual(a, Agent{Harness: "shell", Access: "none"}) {
 		t.Errorf("a turn naming shell: %+v %v, want a command", a, err)
 	}
 	var bad *Invalid
@@ -222,7 +228,7 @@ func TestAHarnessNameIsNoAgent(t *testing.T) {
 	}
 	// A row that was never an agent, which the upgrade left as it ended: its
 	// word is no agent that was removed.
-	if _, err := n.AddAgent(Claude, nil, policy.Spec{}, agentrow.Change{Keys: []string{Claude}}); err != nil {
+	if _, err := n.AddAgent(Claude, nil, policy.Spec{}, agentrow.Change{Keys: []string{Claude}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := n.RemoveAgent(Claude, agentrow.Change{Keys: []string{Claude}}); err != nil {
@@ -250,19 +256,19 @@ func TestLookup(t *testing.T) {
 	broken := errors.New("store")
 	fails := func() (bool, error) { return false, broken }
 
-	if ag, why, err := Lookup("a1", resolve, fails); ag != saved || why != nil || err != nil {
+	if ag, why, err := Lookup("a1", resolve, fails); !reflect.DeepEqual(ag, saved) || why != nil || err != nil {
 		t.Fatalf("saved agent: %+v %v %v", ag, why, err)
 	}
-	if ag, why, err := Lookup("gone", resolve, nil); ag != (Agent{}) || why != ErrNotFound || err != nil {
+	if ag, why, err := Lookup("gone", resolve, nil); !reflect.DeepEqual(ag, Agent{}) || why != ErrNotFound || err != nil {
 		t.Fatalf("no retry: %+v %v %v", ag, why, err)
 	}
-	if ag, why, err := Lookup("gone", resolve, no); ag != (Agent{}) || why != ErrNotFound || err != nil {
+	if ag, why, err := Lookup("gone", resolve, no); !reflect.DeepEqual(ag, Agent{}) || why != ErrNotFound || err != nil {
 		t.Fatalf("new key: %+v %v %v", ag, why, err)
 	}
-	if ag, why, err := Lookup("gone", resolve, yes); ag != (Agent{ID: "gone", Harness: "gone"}) || why != nil || err != nil {
+	if ag, why, err := Lookup("gone", resolve, yes); !reflect.DeepEqual(ag, Agent{ID: "gone", Harness: "gone"}) || why != nil || err != nil {
 		t.Fatalf("retry: %+v %v %v", ag, why, err)
 	}
-	if ag, why, err := Lookup("gone", resolve, fails); ag != (Agent{}) || why != nil || err != broken {
+	if ag, why, err := Lookup("gone", resolve, fails); !reflect.DeepEqual(ag, Agent{}) || why != nil || err != broken {
 		t.Fatalf("key check fails: %+v %v %v", ag, why, err)
 	}
 }

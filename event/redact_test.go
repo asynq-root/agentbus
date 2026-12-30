@@ -58,16 +58,22 @@ var keptFields = map[string][]string{
 	// setting, a policy entry, a call (method and path, never its query), a
 	// host, and the adapter's unknown shapes (names only, adapter.clean).
 	"names": {"Automation.Name", "Automation.Trigger", "Automation.Step", "Automation.Tool", "Automation.Via", "Automation.Event.Agent", "Automation.Origin.Agent", "Automation.Origin.Automation", "Automation.Origin.Step", "On.Automation", "On.WatchesAgent", "On.WatchesAutomation", "Origin.Automation", "Origin.Step", "Vendor", "Client", "Model", "On.Every", "On.Cron", "On.Timezone", "On.At", "ToolsOffered", "ToolName", "Rule", "Rules", "Action", "Resource", "KeyPolicy", "Server", "Tools",
-		"ToolsHidden.Name", "History.Model", "Call", "Host", "Setting", "Keys", "File", "Harness", "Folder",
+		"ToolsHidden.Name", "History.Model", "Call", "Host", "Setting", "Keys", "File", "Harness", "Folder", "HomeWritten",
 		"KeyEnv", "Folders.Name", "Folders.Folder", "Refused.Path", "Refused.Process", "Refused.Operation", "Changes.Files.Path", "Applied.Files", "Applied.Conflicts.Path",
 		"Applied.Against.Left.Path", "Snapshot.Left.Path", "Updated.Conflicts", "Updated.Unresolved",
 		"Updated.Left.Path", "Updated.Unmergeable", "Previewed.Files.Path", "Previewed.Conflicts.Path",
 		"Origin.Agent", "Applied.By.Agent", "Discarded.By.Agent", "Failed.By.Agent", "Removed.Agent", "Updated.By.Agent", "Added.From.Agent", "Unexpected.Where", "Unexpected.Value", "Unexpected.Field",
-		"Plan.Subscription", "Plan.Connection", "Plan.Window", "Package.Package",
+		"Plan.Subscription", "Plan.Connection", "Plan.Window", "Package.Package", "Package.Source",
+		// What a package needs of a machine: the package's own words and
+		// names, checked to hold no secret (packages.Parse).
+		"Package.Needs.Name", "Package.Needs.Version", "Package.Needs.OS", "Package.Needs.How", "Package.Needs.Short", "Package.Needs.URL",
 		// A secret's name, never its value.
 		"Secret",
 		// An integration's name, a package's (packages.NameShape).
 		"Integration",
+		// A machine's label, a name or name@version of a fixed shape
+		// (queue.LabelOK).
+		"Label",
 		// A repository's name, from the turn's own request: matched.
 		"Repository",
 		// Made by the vendor (a tool call's id) or the caller (an idempotency
@@ -86,7 +92,7 @@ var keptFields = map[string][]string{
 	"fixed words": {"Kind", "Outcome", "PolicySide", "On.Event", "On.Report", "On.Reason",
 		"Join.Reason", "SignIn.Reason", "History.From",
 		"From.Kind", "For.Kind",
-		"Added.Kind", "Edited", "Access", "Mode", "ModelSource", "Policy", "State", "Continuity", "Unkept", "CommandLimit", "Wall.Level", "Wall.Engine",
+		"Added.Kind", "Edited", "Access", "Login", "Mode", "ModelSource", "Policy", "State", "Continuity", "Unkept", "CommandLimit", "Wall.Level", "Wall.Engine",
 		"Changes.Files.Change", "Applied.Result", "Applied.By.Kind", "PutAway.Kept", "ArchiveWhy", "Removed.Why", "Removed.Kept", "Discarded.By.Kind",
 		"Failed.Action", "Failed.By.Kind", "Updated.Result", "Updated.By.Kind", "Previewed.Files.Change",
 		"Origin.Kind", "Origin.TurnKind", "Automation.Origin.Kind", "Automation.Origin.TurnKind", "By.Kind", "ErrorOf.Author", "ErrorOf.Kind", "Added.From.Kind", "SecretSource",

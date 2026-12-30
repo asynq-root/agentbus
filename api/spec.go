@@ -221,19 +221,14 @@ var constraints = map[string]func(*openapi3.Schema){
 		s.Type = &openapi3.Types{"string", "null"}
 		s.Enum = []any{"", settings.ModeDirect, settings.ModeCopy, nil}
 	},
-	// A new agent needs name, harness, access and mode, or from: a package
-	// may give any of them, and the body's own fields lie over it.
+	// A new agent is made from one package: from, or file. The package gives
+	// what the body leaves out.
 	"NewAgent": func(s *openapi3.Schema) {
 		closed(s)
-		whole := slices.Clone(s.Required)
-		if !slices.Contains(whole, "mode") {
-			whole = append(whole, "mode")
-		}
 		s.Required = nil
-		// with is read only with from.
-		noWith := &openapi3.SchemaRef{Value: &openapi3.Schema{Required: []string{"with"}}}
-		s.AnyOf = openapi3.SchemaRefs{{Value: &openapi3.Schema{Required: whole, Not: noWith}}, {Value: &openapi3.Schema{Required: []string{"from"}}}}
+		s.OneOf = openapi3.SchemaRefs{{Value: &openapi3.Schema{Required: []string{"from"}}}, {Value: &openapi3.Schema{Required: []string{"file"}}}}
 	},
+	"NewAgent.file": minLength(1),
 	// A tool of one's own, whole, or from alone.
 	"NewTool": func(s *openapi3.Schema) {
 		closed(s)
@@ -699,6 +694,11 @@ func describeRoutes(table []route, runner bool) (*openapi3.T, error) {
 			op.Parameters = append(op.Parameters, &openapi3.ParameterRef{Value: openapi3.NewPathParameter("signin").
 				WithDescription("A cockpit sign-in's id (si_ and 16 hex digits), from GET /api/v0/keys/{id}/signins or GET /api/v0/keys/me.").
 				WithSchema(&openapi3.Schema{Type: &openapi3.Types{"string"}, Pattern: sessionID.String()})})
+		}
+		if strings.Contains(rt.path, "{label}") {
+			op.Parameters = append(op.Parameters, &openapi3.ParameterRef{Value: openapi3.NewPathParameter("label").
+				WithDescription("A machine's label: a name, 1 to 64 of A-Z, a-z, 0-9 and . _ : -, starting with a letter or digit, optionally followed by @ and a version, 1 to 64 of A-Z, a-z, 0-9 and . + -, starting with a letter or digit, such as claude@2.1.358. Another shape gets 400.").
+				WithSchema(&openapi3.Schema{Type: &openapi3.Types{"string"}})})
 		}
 		if strings.Contains(rt.path, "{path}") {
 			op.Parameters = append(op.Parameters, &openapi3.ParameterRef{Value: openapi3.NewPathParameter("path").

@@ -50,19 +50,15 @@ type Removal struct {
 	Seq   int64  `json:"seq"`
 	Why   string `json:"why"`
 	// Session is the archived session, whose home goes, and Workspace the
-	// workspace it ran in, which names the copy's lock. Copy: the copy goes
-	// too; with it false, another open session still uses it, or the
-	// workspace has none.
+	// workspace it ran in, which names its line.
 	Session   string          `json:"session,omitempty"`
 	Workspace ids.WorkspaceID `json:"workspace,omitempty"`
-	Copy      bool            `json:"copy,omitempty"`
 	// Scratch, for a session with no working folder, is the session whose
 	// scratch it ran in: its own or its asker's. The scratch goes too, unless
 	// Shared, which is decided as the job is handed out (decideShared). Only
 	// the job in the scratch's line names it.
 	Scratch ids.SessionID `json:"scratch,omitempty"`
-	// Shared: the copy stays because another session of the workspace is open,
-	// or the scratch because one that works in it is.
+	// Shared: the scratch stays because a session that works in it is open.
 	Shared bool `json:"shared,omitempty"`
 	// Agent, in place of Session, is the removed agent, whose home goes. Key is
 	// the key it acted with, which names its cache on a machine
@@ -159,7 +155,7 @@ func (q *Queue) QueueRemoval(team string, r Removal, machine string) (n int, gon
 	// (scratchMachine).
 	placing := false
 	if r.Scratch != "" && copyOn == "" {
-		if _, _, _, placing, err = q.QueuedPlace(team, r.Session); err != nil {
+		if _, _, placing, err = q.QueuedPlace(team, r.Session); err != nil {
 			return 0, nil, err
 		}
 	}
@@ -203,8 +199,6 @@ func (q *Queue) QueueRemoval(team string, r Removal, machine string) (n int, gon
 			// and with none named, any its turns ran on.
 			if m == copyOn || copyOn == "" && (m == machine || machine == "") {
 				spec.Workspace = CopyKey(r.Workspace, r.Session)
-			} else {
-				here.Copy, here.Shared = false, false
 			}
 		}
 		spec.Remove = &here
@@ -225,24 +219,21 @@ func (q *Queue) QueueRemoval(team string, r Removal, machine string) (n int, gon
 }
 
 // QueuedPlace is where session's newest turn that has not ended will run: its
-// workspace, its machine, and whether in a copy. The record does not hold the
+// workspace and its machine. The record does not hold the
 // workspace yet while its folder is being checked (awaits.go). ok is false when
 // the session has no such turn.
-func (q *Queue) QueuedPlace(team, session string) (ws ids.WorkspaceID, machine string, isolate, ok bool, err error) {
+func (q *Queue) QueuedPlace(team, session string) (ws ids.WorkspaceID, machine string, ok bool, err error) {
 	var raw string
 	err = q.db.QueryRow(`SELECT spec FROM jobs WHERE team = ? AND kind = 'turn' AND ended IS NULL
 		AND COALESCE(session, json_extract(spec, '$.session')) = ? ORDER BY rowid DESC LIMIT 1`, team, session).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", "", false, false, nil
+		return "", "", false, nil
 	}
 	if err != nil {
-		return "", "", false, false, fmt.Errorf("queue: read session work: %w", err)
+		return "", "", false, fmt.Errorf("queue: read session work: %w", err)
 	}
-	var s Spec
-	if err := json.Unmarshal([]byte(raw), &s); err != nil {
-		return "", "", false, false, fmt.Errorf("queue: read session work: %w", err)
-	}
-	return s.Workspace, s.Machine, s.Isolate, true, nil
+	s := readSpec(raw)
+	return s.Workspace, s.Machine, true, nil
 }
 
 // machineOfCopy is the machine the copy ws is on, or "".
@@ -293,12 +284,25 @@ func (q *Queue) machineLive(team, machine string) (bool, error) {
 	return live, nil
 }
 
-// Why a turn ends that a full disk held while the removal of what it would run
-// in went first (heldForDisk, endClosedTx): it is older than the decision, so
-// it never makes that again.
+// ArchivedBeforeStart is why a turn ends that a full disk held while the
+// archive of its session went first (heldForDisk, endClosedTx): it is older
+// than the decision, so it never makes that again. One held while its agent's
+// removal went first ends with AgentRemovedWhy.
+const ArchivedBeforeStart = "its session was archived before this turn started; send the turn again to bring the session back"
+
+// AgentRemovedWhy is why a session whose own agent was removed takes no more
+// turns, and the way on (#410): the session's why, and what a turn sent there
+// is refused with (package api), and what a turn of it ends with that a full
+// disk held while the removal went first (endClosedTx). No other agent runs in
+// a session.
+func AgentRemovedWhy(session ids.SessionID) string {
+	return agentRemovedHead + string(session) + agentRemovedEnd
+}
+
+// AgentRemovedWhy's words around the session's id.
 const (
-	ArchivedBeforeStart     = "its session was archived before this turn started; send the turn again to bring the session back"
-	AgentRemovedBeforeStart = "its agent was removed before this turn started; send it to another agent"
+	agentRemovedHead = "This session's agent was removed, so the session takes no more turns. To go on, start a new session and ask its agent to continue from session "
+	agentRemovedEnd  = "."
 )
 
 // removeTake is, in SQL, what a remove job j waits for besides its lane:

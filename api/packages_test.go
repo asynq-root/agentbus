@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/staysup/agentbus/event"
 	"github.com/staysup/agentbus/jobs"
 	"github.com/staysup/agentbus/packages"
+	"github.com/staysup/agentbus/packages/packagestest"
 )
 
 // withPackages gives e's API the fixture registry's packages, and the saved
@@ -177,7 +180,7 @@ func TestAgentFromPackage(t *testing.T) {
 	made := saveAgent(t, e, "POST", "/api/v0/agents", `{"from":{"package":"test_lead"},"with":{"harness":"codex"}}`)
 	if made.Name != "Test lead" || made.Harness != "codex" || made.Access != "subscription" || made.Mode != "direct" || made.Model != "" ||
 		!strings.Contains(made.Description, "Reads a brief, then starts one agent per part of it.") ||
-		made.From == nil || *made.From != (event.PackageRef{Package: "test_lead", Version: 3}) {
+		made.From == nil || !reflect.DeepEqual(*made.From, event.PackageRef{Package: "test_lead", Version: 3}) {
 		t.Fatalf("made %+v", made)
 	}
 	var got SavedAgent
@@ -190,7 +193,7 @@ func TestAgentFromPackage(t *testing.T) {
 		t.Fatalf("from on the wire: %d %s", resp.StatusCode, raw)
 	}
 	ev := lastAgentChange(t, e)
-	if ev.Package == nil || *ev.Package != *made.From || len(ev.Keys) != 1 || ev.Keys[0] != string(made.ID) {
+	if ev.Package == nil || !reflect.DeepEqual(ev.Package, made.From) || len(ev.Keys) != 1 || ev.Keys[0] != string(made.ID) {
 		t.Fatalf("the create's event: %+v", ev)
 	}
 	if j, _ := json.Marshal(ev); !strings.Contains(string(j), `"package":{"package":"test_lead","version":3}`) {
@@ -228,7 +231,7 @@ func TestAgentFromPackage(t *testing.T) {
 		{"input fails the agent check", `{"from":{"package":"test_lead"},"with":{"harness":"claude","model":"bad model"},"name":"A"}`, "with.model: model must match"},
 		{"body field fails as today", `{"from":{"package":"test_lead"},"with":{"harness":"claude"},"name":"A","access":"telepathy"}`, `"access must be subscription, openrouter, api or a provider (xai)"`},
 		{"no such package", `{"from":{"package":"test_nope"}}`, "from.package: no agent package named"},
-		{"with without from", `{"name":"A","harness":"claude","access":"subscription","mode":"direct","with":{"harness":"claude"}}`, "with: is read only with from"},
+		{"with without a package", `{"name":"A","harness":"claude","access":"subscription","mode":"direct","with":{"harness":"claude"}}`, "name the package to make the agent from"},
 		{"name taken", `{"from":{"package":"test_lead"},"with":{"harness":"claude"}}`, "an agent named"},
 		{"from with a version", `{"from":{"package":"test_lead","version":3},"with":{"harness":"claude"}}`, badNewAgent},
 		{"mode sent empty, none in the package", `{"from":{"package":"test_plain"},"mode":""}`, agents.BadMode},
@@ -254,7 +257,7 @@ func TestAgentFromPackageWithHome(t *testing.T) {
 	e := newJobsEnv(t)
 	withPackages(t, e)
 	made := saveAgent(t, e, "POST", "/api/v0/agents", `{"from":{"package":"test_lead"},"with":{"harness":"claude"},"home":"agent"}`)
-	if made.Home != agents.HomeAgent || made.From == nil || *made.From != (event.PackageRef{Package: "test_lead", Version: 3}) {
+	if made.Home != agents.HomeAgent || made.From == nil || !reflect.DeepEqual(*made.From, event.PackageRef{Package: "test_lead", Version: 3}) {
 		t.Fatalf("made %+v", made)
 	}
 	var got SavedAgent
@@ -262,8 +265,12 @@ func TestAgentFromPackageWithHome(t *testing.T) {
 		t.Fatalf("read back: %d %+v", code, got)
 	}
 	plain := saveAgent(t, e, "POST", "/api/v0/agents", `{"from":{"package":"test_lead"},"with":{"harness":"claude"},"name":"Plain home"}`)
-	if plain.Home != agents.HomePerson {
-		t.Fatalf("no home sent: %+v", plain)
+	if plain.Home != agents.HomeAgent {
+		t.Fatalf("no home sent: %+v, want its own (from 0.7.8 on)", plain)
+	}
+	mine := saveAgent(t, e, "POST", "/api/v0/agents", `{"from":{"package":"test_lead"},"with":{"harness":"claude"},"name":"Mine","home":"person"}`)
+	if mine.Home != agents.HomePerson {
+		t.Fatalf("home person sent: %+v", mine)
 	}
 	resp, raw := do(t, e.req(t, "POST", "/api/v0/agents", strings.NewReader(`{"from":{"package":"test_lead"},"with":{"harness":"claude"},"name":"Bad home","home":"robot"}`)))
 	if resp.StatusCode != 400 || !strings.Contains(raw, agents.BadHome) {
@@ -275,25 +282,23 @@ func TestAgentFromPackageWithHome(t *testing.T) {
 	}
 }
 
-// A body with no from is saved exactly as before: no from in the reply, the
-// agent or its event.
-func TestAgentWithoutFromUnchanged(t *testing.T) {
+// An agent a release before 0.7.8 saved with no package keeps having none: not in
+// a read, an edit, its row or the edit's event. The edit is as before.
+func TestAnAgentWithNoPackageIsEditedAsBefore(t *testing.T) {
 	e := newJobsEnv(t)
 	withPackages(t, e)
-	a := saveAgent(t, e, "POST", "/api/v0/agents", `{"name":"Plain","harness":"claude","access":"subscription","mode":"direct","description":"Does things."}`)
-	if a.From != nil || a.Description != "Does things." {
-		t.Fatalf("saved %+v", a)
+	a := savedByHand(t, e, "Plain")
+	path := "/api/v0/agents/" + string(a.ID)
+	edited := saveAgent(t, e, "PUT", path, `{"name":"Plain two","harness":"codex","access":"subscription","model":"m-two","description":"Does more."}`)
+	if edited.Name != "Plain two" || edited.Harness != "codex" || edited.Model != "m-two" || edited.Description != "Does more." || edited.Mode != "direct" || edited.From != nil || edited.KeyID != a.KeyID {
+		t.Fatalf("edited %+v", edited)
 	}
-	resp, raw := do(t, e.req(t, "GET", "/api/v0/agents/"+string(a.ID), nil))
-	if resp.StatusCode != 200 || strings.Contains(raw, `"from"`) {
-		t.Fatalf("read: %d %s", resp.StatusCode, raw)
-	}
-	if ev := lastAgentChange(t, e); ev.Package != nil {
+	if ev := lastAgentChange(t, e); ev.Package != nil || !slices.Contains(ev.Keys, string(a.ID)+".harness") {
 		t.Fatalf("event %+v", ev)
 	}
-	resp, raw = do(t, e.req(t, "POST", "/api/v0/agents", strings.NewReader(`{"name":"NoMode","harness":"claude","access":"subscription"}`)))
-	if resp.StatusCode != 400 || !strings.Contains(raw, agents.BadMode) {
-		t.Fatalf("no mode: %d %s", resp.StatusCode, raw)
+	withAgents(t, e) // as control reads its rows at a start
+	if resp, raw := do(t, e.req(t, "GET", path, nil)); resp.StatusCode != 200 || strings.Contains(raw, `"from"`) || !strings.Contains(raw, `"name":"Plain two"`) {
+		t.Fatalf("read: %d %s", resp.StatusCode, raw)
 	}
 }
 
@@ -309,11 +314,11 @@ func TestAgentDescriptionLimit(t *testing.T) {
 	body := func(name, d string) string {
 		return fmt.Sprintf(`{"name":%q,"harness":"claude","access":"subscription","mode":"direct","description":%q}`, name, d)
 	}
-	a := saveAgent(t, e, "POST", "/api/v0/agents", body("Role", role))
+	a := saveAgent(t, e, "POST", "/api/v0/agents", packagestest.Agent(body("Role", role)))
 	if a.Description != role {
 		t.Fatalf("the role came back with %d bytes", len(a.Description))
 	}
-	resp, raw := do(t, e.req(t, "POST", "/api/v0/agents", strings.NewReader(body("Over", role+"x"))))
+	resp, raw := do(t, e.req(t, "POST", "/api/v0/agents", strings.NewReader(packagestest.Agent(body("Over", role+"x")))))
 	if resp.StatusCode != 400 || !strings.Contains(raw, "description must be at most 16384 bytes") {
 		t.Fatalf("one byte over: %d %s", resp.StatusCode, raw)
 	}
@@ -328,14 +333,17 @@ func TestOpenAPIAgentFromBody(t *testing.T) {
 	doc := loadSpec(t)
 	schema := doc.Paths.Value("/api/v0/agents").GetOperation("POST").RequestBody.Value.Content.Get("application/json").Schema.Value
 	for body, takes := range map[string]bool{
-		`{"from":{"package":"test_lead"},"with":{"harness":"claude"}}`:                                      true,
-		`{"from":{"package":"test_lead"},"with":{"harness":"claude"},"mode":"direct"}`:                      true,
-		`{"from":{"package":"test_lead"},"with":{"harness":1}}`:                                             false,
-		`{"from":{"package":"test_lead","version":2}}`:                                                      false,
-		`{"from":{"package":"Bad-Name"}}`:                                                                   false,
-		`{"with":{"harness":"claude"}}`:                                                                     false,
+		`{"from":{"package":"test_lead"},"with":{"harness":"claude"}}`:                 true,
+		`{"from":{"package":"test_lead"},"with":{"harness":"claude"},"mode":"direct"}`: true,
+		`{"from":{"package":"test_lead"},"with":{"harness":1}}`:                        false,
+		`{"from":{"package":"test_lead","version":2}}`:                                 false,
+		`{"from":{"package":"Bad-Name"}}`:                                              false,
+		`{"with":{"harness":"claude"}}`:                                                false,
+		`{"file":"package: a","with":{"harness":"claude"},"name":"A"}`:                 true,
+		`{"file":"package: a","from":{"package":"test_lead"}}`:                         false,
+		`{"file":""}`: false,
 		`{"name":"A","harness":"claude","access":"subscription","mode":"copy","with":{"harness":"claude"}}`: false,
-		`{"name":"A","harness":"claude","access":"subscription","mode":"direct"}`:                           true,
+		`{"name":"A","harness":"claude","access":"subscription","mode":"direct"}`:                           false,
 		`{"name":"A","harness":"claude","access":"subscription","mode":"copy"}`:                             false,
 	} {
 		var v any

@@ -34,7 +34,8 @@ import (
 
 // keysSchema makes the keys' table.
 const keysSchema = `
--- A key (keys.go). Only its value's hash is kept. key_hash is NULL for a key
+-- A key (keys.go). Only its value's hash is kept, the one in force: one that
+-- was replaced is in signins (ReplaceKeySecret). key_hash is NULL for a key
 -- with no value: an agent's, or a root nobody holds. policy is the key's own
 -- lines as JSON (policy.Spec, SpecColumn), never the worked-out result, and
 -- version its version. made_by is the key that made it, NULL for a root only.
@@ -290,7 +291,7 @@ func (q *Queue) HasKeys(team string) (bool, error) {
 }
 
 // KeyHashes are the hashes of every key and sign-in team ever had, ended or
-// not: a start pins them for redaction (cmd/agentbus, pinKeyHashes).
+// not, and of every secret a new one replaced: a start pins them for redaction (cmd/agentbus, pinKeyHashes).
 func (q *Queue) KeyHashes(team string) ([]string, error) {
 	rows, err := q.db.Query(`SELECT key_hash FROM api_keys WHERE team = ?1 AND key_hash IS NOT NULL
 		UNION ALL SELECT token_hash FROM signins WHERE team = ?1`, team)

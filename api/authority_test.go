@@ -276,13 +276,10 @@ var agentRefusals = map[string]string{
 	`API.sendRefusal: turnSendNoSession`:           limWhere,
 	`API.sendRefusal: turnSendNoOwner`:             limWhere,
 	`API.sendRefusal: turnSendNotKeys`:             limWhere,
-	`API.sendRefusal: turnSendCopy`:                limWhere,
 	`API.sendRefusal: turnSendFolder`:              limWhere,
 	`API.firstTurn: turnSendFolder`:                limWhere, // the same, on the session it opens
 	`API.checkTimerTurn: turnSendFolder`:           limWhere, // the same, on a timer a turn makes
 	`API.timerCaller: "the timer's key has ended"`: limBrake,
-	// A copy's promise: no turn it asks for in scratch goes without the box.
-	`API.mayAskUnboxed: turnUnboxedRefused`: limWhere,
 	// A copy's scratch own goes on no machine but its own.
 	`API.scratchMachine: scratchOtherMachine`: limWhere,
 	// A push through an integration that the edge refuses: a ref other than
@@ -290,8 +287,8 @@ var agentRefusals = map[string]string{
 	// owner's rules for that integration, set in its package.
 	`API.integrationHTTP: refused.Why`: limBrake,
 	// The owner ended a key the work needs: the agent's, or one above it.
-	`API.turnAgent: why.Error()`: limBrake,
-	`API.writeKeyEnded: a.endedWhy(callerOf(r), err) + ", so nothing new is started or made with it or below it"`: limBrake,
+	`API.turnAgent: why.Error()`:                                   limBrake,
+	`API.writeKeyEnded: a.endedWhy(callerOf(r), err) + keyEndedSo`: limBrake,
 	// Sessions and workspaces.
 	// An archive removes files: the person's own hand only
 	// (his call, 2026-12-22, DESIGN_session_lifecycle).

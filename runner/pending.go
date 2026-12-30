@@ -40,7 +40,7 @@ func (r *Runner) keptPath(attemptID string) string {
 	return filepath.Join(r.cfg.Finishes, attemptID+".json")
 }
 
-// keep writes the attempt's end f to disk, whole or not at all.
+// keep writes the attempt's end f to disk, whole or not at all (durable).
 func (r *Runner) keep(at *attempt, f queue.Finish) {
 	if r.cfg.Finishes == "" {
 		return
@@ -60,8 +60,11 @@ func (r *Runner) keep(at *attempt, f queue.Finish) {
 	}
 	if err == nil {
 		tmp := r.keptPath(at.a.ID) + ".tmp"
-		if err = os.WriteFile(tmp, b, 0o600); err == nil {
+		if err = r.durable.write(tmp, b); err == nil {
 			err = os.Rename(tmp, r.keptPath(at.a.ID))
+		}
+		if err == nil {
+			err = r.durable.named(r.cfg.Finishes)
 		}
 	}
 	if err != nil {
@@ -108,6 +111,10 @@ func (r *Runner) sendKept(ctx context.Context, wg *sync.WaitGroup) {
 // copyNotRead is why a turn that ran in a copy as the runner was updated ends
 // failed. Fixed wording.
 const copyNotRead = "Copy is retired, so AgentBus did not read what this turn changed in its copy, and changed nothing there. Your folder is unchanged."
+
+// The lines from copyNotRead to keptOfCopy, kept.Space and ReasonChangesNotKept go in
+// 0.7.9. Only a runner of 0.7.6 kept such an end, for the runner that starts next.
+// Without them such a turn reads finished, and the person's folder is safe either way.
 
 // keptOfCopy makes a turn's kept end f say its changes were not kept, when it ran
 // in the copy space, before the runner was one that touches none: what it changed

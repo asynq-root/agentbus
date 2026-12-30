@@ -4,7 +4,8 @@ package api
 // its own narrowing of the key above it (0.7.3, DESIGN_policy.md, section 6),
 // changed with PATCH and the version it was read at. A key's value is shown
 // once, in the reply that makes it; control keeps only its SHA-256
-// (queue/keys.go). It works until revoked. Any key may be revoked, the first
+// (queue/keys.go). It works until it is replaced (replaceKeySecret), which ends
+// nothing else, or the key is revoked. Any key may be revoked, the first
 // and the last included, so a leaked key can always be shut off: agentbus open
 // on the machine is the way back in (signin.go, fromMachine), and no key is
 // needed for it. The person's first key is made at setup, or on an upgrade is
@@ -28,8 +29,8 @@ package api
 // The record names the person through the key on what it does, from
 // control's table and never from the request: by on an apply, a discard, an
 // update or a close; from on the turns it starts (control binds the key to
-// the turn's events, jobs/record.go); key.created, key.updated and
-// key.revoked, each due with its write (queue/due.go); and one
+// the turn's events, jobs/record.go); key.created, key.updated,
+// key.secret_replaced and key.revoked, each due with its write (queue/due.go); and one
 // service.log line per call (NoteCaller). A key's value and every header
 // stay out of all of them.
 
@@ -96,6 +97,9 @@ type KeyStore interface {
 	OpenWork(team, id string) (turns []queue.Job, ons []queue.On, found bool, err error)
 	RevokeKey(team, id string) (queue.Key, error)
 	RevokeKeyBy(team, id string, by *queue.By, actor json.RawMessage) (queue.Key, error)
+	// ReplaceKeySecret replaces a key's secret and ends nothing else, asked by
+	// by with the credential whose hash is with (queue.ReplaceKeySecret).
+	ReplaceKeySecret(team, id string, by *queue.By, with, secretHash string, actor json.RawMessage, now time.Time) (queue.Key, error)
 	KeyUsed(id string, now time.Time) error
 	// Live is the one answer to whether a key is live: every key above it is
 	// (queue.Live). KeyByHash and CreateKeyBy ask it inside.
@@ -133,6 +137,11 @@ const (
 	keyRevokedNotRecorded = "the key is revoked, but the record could not be written"
 	// keyChangedNotRecorded: the policy is changed, its record is missing.
 	keyChangedNotRecorded = "the key's policy is changed, but the record could not be written"
+	// credentialEnded: the caller's own secret or sign-in ended while its
+	// request to replace a secret was under way.
+	credentialEnded = "the secret or sign-in this was asked with no longer works: it was replaced or ended, and nothing was changed"
+	// noSecret: the key has none to replace.
+	noSecret = "this key has no secret to replace: it is an agent's own key, or a root key made by a sign-in after the first was revoked"
 	// badKeyBody: POST /api/v0/keys's body is not one of its shapes.
 	badKeyBody = "the body must be {\"name\": \"...\"}, with optionally a policy {\"allow\": [...], \"forbid\": [...]}"
 	// badKeyPatch: PATCH /api/v0/keys/{id}'s body is not its shape.
@@ -168,7 +177,7 @@ type keyPatchBody struct {
 type KeyView struct {
 	queue.Key
 	Inherits []string `json:"inherits" doc:"The keys above it, the nearest first, the root key last. Each must let a request pass."`
-	Warnings []string `json:"warnings,omitempty" doc:"On the reply to a change: what in its policy matches nothing now, such as a line that names an agent that does not exist yet, or is not applied in this release. The policy is kept as sent."`
+	Warnings []string `json:"warnings,omitempty" doc:"On the reply to a change: what in its policy matches nothing now, such as a line that names an agent that does not exist yet, or is not applied in this release; and which agents run without the box and may not any more, with what to change. The policy is kept as sent."`
 	// SignIn is the calling sign-in, on GET /api/v0/keys/me only.
 	SignIn *queue.SignIn `json:"signin,omitempty" doc:"On GET /api/v0/keys/me, when the call came through a cockpit sign-in of the key: that sign-in. DELETE /api/v0/keys/{id}/signins/{signin} with its id signs this browser out."`
 }
@@ -288,12 +297,32 @@ var apiKeyRoutes = []route{
 		summary: "Change a key's policy",
 		doc: "Replace a key's policy, whole, from the version it was read at. A key may only narrow itself: its forbids stay, and nothing new is allowed. A key above it may set any policy that the keys above the changed one cover, so it can give back what it took away. The root key alone changes its own, as it likes. No other key changes it. " +
 			"It applies to the next request of the key and of every key below it, and to a turn when it next starts: a running turn keeps the lines it started with. " +
+			"A line forbid permissions takes box away too: a turn of an agent that runs without the box then ends failed, and warnings in the reply says whose. Write except: [box] on that line to leave them running. " +
 			"The caller's policy must allow updateKey on the key. A key.updated event keeps the new policy, its version and who changed it.",
 		body: KeyPatch{},
 		replies: []reply{ok(200, KeyView{}, "Changed: the key, with its new version."), badRequest,
 			fail(403, "The caller's policy refuses updateKey, the key asks for more than it holds, the caller is not above the key, or a key above does not cover a line: rule says which."),
 			fail(404, "No such key, or it is revoked."), ok(409, KeyStale{}, "The key's policy changed since: version is the one in force."), noKeys, storeFailed},
 		serve: (*API).updateKey},
+	{method: "POST", path: "/api/v0/keys/{id}/secret", op: "replaceKeySecret", action: "updateKey", level: policy.Permissions, in: inNone, res: policy.KeyType,
+		idDoc:   "An API key's id (key_ and 16 hex digits), from GET /api/v0/keys.",
+		tag:     "API keys",
+		summary: "Replace a key's secret",
+		doc: "Replace a key's secret and keep the key: the first thing to do when a secret has leaked. The reply holds the new secret, in key, this once; control keeps only its hash. No body is read. " +
+			"The old secret gets 401 from its next use, on every route, and an event stream open with it closes before its next event, or at its next ping. " +
+			"The key keeps its id, name, policy, version and parent. The keys below it, agents' own among them, its cockpit sign-ins, sessions, automations, timers and running turns all go on. " +
+			"So does whatever somebody made with the leaked secret, such as a key or a sign-in: look for it with GET /api/v0/keys, GET /api/v0/keys/{id}/signins and GET /api/v0/keys/{id}/made, or revoke the key to end all of it. " +
+			"A key replaces its own secret and those of the keys below it, the root key its own too; any other is refused with 403. A cockpit sign-in asks as its key, and a turn as its agent's key. The caller's policy must allow updateKey on the key. " +
+			"Of two calls a key makes at once on itself with one secret, one replaces it and the other gets 401. A key above it, or a cockpit sign-in, still works after a replace, so two such calls can both answer 200: the secret of the later one is in force, and the other's gets 401. " +
+			"If the reply is lost, so is the new secret: call this again with a key above it or a cockpit sign-in of the key. For the root key, agentbus open on control's machine gives such a sign-in. " +
+			"The data folder's token file is not changed: if it held this key's secret, it now holds one that no longer works. " +
+			"A key.secret_replaced event records which key, when and who asked, never a secret or a hash. If it cannot be written at once, the reply is the same and the event is written later.",
+		replies: []reply{ok(200, MadeKey{}, "Replaced. key is the new secret, shown this once."),
+			fail(400, "The key has no secret: it is an agent's own key, or a root key made by a sign-in after the first was revoked."),
+			fail(401, "No valid token, or the caller's own secret or sign-in was replaced or ended while this call was under way: nothing was changed."),
+			fail(403, "The caller's policy refuses updateKey, or the key is neither the caller's own nor below it: rule says which."),
+			fail(404, "No such key, or it is revoked."), noKeys, storeFailed},
+		serve: (*API).replaceKeySecret},
 	{method: "DELETE", path: "/api/v0/keys/{id}", op: "revokeKey", level: policy.Permissions, in: inNone, res: policy.KeyType,
 		idDoc:   "An API key's id (key_ and 16 hex digits), from GET /api/v0/keys.",
 		tag:     "API keys",
@@ -305,7 +334,7 @@ var apiKeyRoutes = []route{
 			"Its cockpit sign-ins, and those of every key below it, end with it. A sign-in is a credential of its key: what is made or asked for through it belongs to the key, so ending a sign-in alone (DELETE /api/v0/keys/{id}/signins/{signin}) ends none of it. " +
 			"The ons that belong to the key, or to one below it, end with it: timers, watches, and what starts an automation. So do the automations it or they added: nothing starts one again. An automation that a turn added belongs to that turn's agent's key; when only the key that asked for the turn ends, its schedule and event end, and it can still be called. A run that belongs to an ended key ends canceled and starts no further step; its turns that run are held as any other. " +
 			"A key revokes itself and the keys below it; any other is refused with 403. What was done stays in the record under each key's name, and one key.revoked event says who revoked this key. " +
-			"Any key may be revoked, the last one and the root key included, the root key by itself, so a leaked key can always be shut off. The root key is the first one, and made_by leads every other key to it: revoking it ends them all, the agents' too. What stays: the machines it approved, and what its turns did. After a leak, look for what the key did: the record names it on the turns it started and the keys it made, and the service log names it on every call it made. GET /api/v0/keys/{id}/made lists the turns that run on. With every key revoked, run agentbus open on the machine: its sign-in link needs no key. No body is read. " +
+			"Any key may be revoked, the last one and the root key included, the root key by itself, so a leaked key can always be shut off. To shut off only its secret and end nothing else, POST /api/v0/keys/{id}/secret. The root key is the first one, and made_by leads every other key to it: revoking it ends them all, the agents' too. What stays: the machines it approved, and what its turns did. After a leak, look for what the key did: the record names it on the turns it started and the keys it made, and the service log names it on every call it made. GET /api/v0/keys/{id}/made lists the turns that run on. With every key revoked, run agentbus open on the machine: its sign-in link needs no key. No body is read. " +
 			"The caller's policy must allow revokeKey on the key, an action at permissions.",
 		replies: []reply{{status: 204, doc: "Revoked.", empty: true}, fail(403, "The caller's policy refuses revokeKey, or the key is neither the caller's own nor below it: rule says which."), fail(404, "No such key, or it is already revoked."),
 			noKeys, storeFailed},
@@ -837,8 +866,58 @@ func (a *API) updateKey(w http.ResponseWriter, r *http.Request, id string) {
 		a.internal(w)
 		return
 	}
-	v.Warnings = spec.Warnings(a.existsFor(c))
+	v.Warnings = append(spec.Warnings(a.existsFor(c)), a.turnsStopped(c, k.ID)...)
 	writeJSON(w, http.StatusOK, v)
+}
+
+// replaceKeySecret answers POST /api/v0/keys/{id}/secret. Once the queue has
+// the new hash the old secret is refused, so from there on the reply always
+// carries the new one: nothing after the write can fail it.
+func (a *API) replaceKeySecret(w http.ResponseWriter, r *http.Request, id string) {
+	w.Header().Set("Cache-Control", "no-store")
+	if a.cfg.Keys == nil {
+		writeError(w, http.StatusServiceUnavailable, noKeysHere)
+		return
+	}
+	secret, err := NewKey()
+	if err != nil {
+		a.internal(w)
+		return
+	}
+	c := callerOf(r)
+	with := ""
+	if tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && c.Turn == "" {
+		with = HashOf(tok)
+	}
+	actor, _ := json.Marshal(jobs.EventBy(c.actor()))
+	k, err := a.cfg.Keys.ReplaceKeySecret(queue.DefaultTeam, id, c.actor(), with, HashOf(secret), actor, a.cfg.Now())
+	switch {
+	case a.writeKeyEnded(w, r, err):
+		return
+	case errors.Is(err, queue.ErrCredentialEnded):
+		writeError(w, http.StatusUnauthorized, credentialEnded)
+		return
+	case errors.Is(err, queue.ErrNotFound):
+		writeError(w, http.StatusNotFound, noKey)
+		return
+	case errors.Is(err, queue.ErrNoSecret):
+		writeError(w, http.StatusBadRequest, noSecret)
+		return
+	case a.notAbove(w, r, policy.Ask{Action: "updateKey", On: policy.Named(policy.KeyType, id)}, err):
+		return
+	case err != nil:
+		a.internal(w)
+		return
+	}
+	redact.Known.Pin(secret)
+	a.logKey("key.secret_replaced id=%s", k.ID)
+	// Not written now, it is still due, and control's tick writes it.
+	_ = a.recordKeys()
+	v := KeyView{Key: k, Inherits: []string{}}
+	for _, up := range slices.Backward(k.Chain[:len(k.Chain)-1]) {
+		v.Inherits = append(v.Inherits, up.Key)
+	}
+	writeJSON(w, http.StatusOK, MadeKey{KeyView: v, Key: secret})
 }
 
 func (a *API) revokeKey(w http.ResponseWriter, r *http.Request, id string) {
@@ -956,9 +1035,13 @@ func (a *API) writeKeyEnded(w http.ResponseWriter, r *http.Request, err error) b
 	if id := callerOf(r).KeyID; id != "" && a.cfg.Keys != nil && errors.Is(a.cfg.Keys.Live(queue.DefaultTeam, id), queue.ErrTreeRevoked) {
 		return writeRevoked(w, queue.ErrTreeRevoked)
 	}
-	writeError(w, http.StatusForbidden, a.endedWhy(callerOf(r), err)+", so nothing new is started or made with it or below it")
+	writeError(w, http.StatusForbidden, a.endedWhy(callerOf(r), err)+keyEndedSo)
 	return true
 }
+
+// keyEndedSo follows endedWhy in the sentence of work refused for it, and in a
+// session's why (sessionWhys).
+const keyEndedSo = ", so nothing new is started or made with it or below it"
 
 const keyEndedWhy = "a key this needs has ended"
 

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -31,7 +32,7 @@ import (
 // its copies on disk.
 
 // retiredWords are what every refusal of such a session says.
-const retiredWords = queue.CopySessionRetired
+const retiredWords = queue.PlaceNotUsable
 
 // treeOf is every name below dir with its mode, its change time and its bytes:
 // two readings that are equal say nothing there was touched.
@@ -97,8 +98,9 @@ func (x *xproc) stopRunner(name string) {
 
 // TestXProcJobsQueuedForACopyNeverRun: jobs 0.7.6 queued for a copy reach a
 // 0.7.7 control and runner. Each way in: a turn whose job says isolate, one whose
-// workspace's row alone says a copy or a worktree, a command by each, and an old
-// run_command job. None starts anything: not in the person's folder, and not in
+// workspace's row alone says a copy or a worktree, one whose workspace only the
+// record says is a copy, a command by each, and an old run_command job. So does a
+// turn in the folder that a later release queued with a field this one does not know. None starts anything: not in the person's folder, and not in
 // the copy.
 func TestXProcJobsQueuedForACopyNeverRun(t *testing.T) {
 	t.Parallel()
@@ -115,6 +117,8 @@ func TestXProcJobsQueuedForACopyNeverRun(t *testing.T) {
 		isolate             bool
 		row                 string // the kind of the workspace's row, "" for none
 		exec                bool   // an old run_command job
+		later               bool   // a turn in the folder, with a field of a later release
+		why                 string // what its end says, "" for retiredWords
 		ws                  string
 		start               turnStart
 	}{
@@ -125,6 +129,9 @@ func TestXProcJobsQueuedForACopyNeverRun(t *testing.T) {
 		{name: "a command that says isolate", agent: "shell", prompt: "echo ran > c.txt", isolate: true},
 		{name: "a command with a row alone", agent: "shell", prompt: "echo ran > c.txt", row: "copy"},
 		{name: "a command with a worktree's row alone", agent: "shell", prompt: "echo ran > c.txt", row: "worktree"},
+		{name: "the record alone", agent: "claude", prompt: "write", why: queue.PlaceNotUsable},
+		{name: "a command, the record alone", agent: "shell", prompt: "echo ran > c.txt", why: queue.PlaceNotUsable},
+		{name: "a later release's field", agent: "claude", prompt: "write", later: true, why: queue.JobNotKnown},
 		{name: "an old run_command job", agent: "shell", prompt: "echo ran > c.txt", row: "copy", exec: true},
 	}
 	// With no runner here, each waits in the queue.
@@ -159,6 +166,10 @@ func TestXProcJobsQueuedForACopyNeverRun(t *testing.T) {
 		}
 		for i := range cases {
 			c := &cases[i]
+			if c.later {
+				must(`UPDATE jobs SET spec = json_set(spec, '$.levitate', json('true')) WHERE turn = ?`, c.start.Turn)
+				continue
+			}
 			c.ws = left.copies[i].ws
 			must(`UPDATE jobs SET spec = json_set(spec, '$.workspace', ?) WHERE turn = ?`, c.ws, c.start.Turn)
 			if c.isolate {
@@ -183,8 +194,8 @@ func TestXProcJobsQueuedForACopyNeverRun(t *testing.T) {
 			continue
 		}
 		state, why := waitEndedState(t, x, c.start.Turn)
-		if state != "failed" || !strings.Contains(why, retiredWords) {
-			t.Errorf("%s: it ended %s (%q), want failed with the retired session's words and its session", c.name, state, why)
+		if want := cmp.Or(c.why, retiredWords); state != "failed" || !strings.Contains(why, want) {
+			t.Errorf("%s: it ended %s (%q), want failed with %q", c.name, state, why, want)
 		}
 	}
 	sameTree(t, "the person's folder", folder, wasFolder)
@@ -217,6 +228,45 @@ func (x *xproc) directWorkspace(f xFolder) string {
 		x.t.Fatalf("a direct workspace: %d %s", code, raw)
 	}
 	return w.Workspace
+}
+
+// TestXProcAFolderInAnOldCopyIsAsAnyOther: what an earlier release left of a copy is
+// the person's folder. Named as one, it is listed, and a session on it works there and
+// nowhere else in it.
+func TestXProcAFolderInAnOldCopyIsAsAnyOther(t *testing.T) {
+	t.Parallel()
+	x := startServer(t, "claude")
+	x.setAgentEnv("ABTEST_FAKE_WRITE=b.txt=written by the agent\n")
+	root := t.TempDir()
+	old := filepath.Join(newCopies(root), "ws_0123456789abcdef")
+	inside, beside := filepath.Join(old, "app"), filepath.Join(newCopies(root), "ws_fedcba9876543210")
+	for _, dir := range []string{inside, beside} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("never applied\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	was := treeOf(t, beside)
+	x.startRunnerAt(x.base, "laptop", root, inside)
+	f := x.folders()
+	if len(f) != 1 || f[0].Name != "app" {
+		t.Fatalf("listed: %+v, want the folder in the old copy", f)
+	}
+	code, raw := x.post("/api/v0/sessions", map[string]any{"workspace": x.directWorkspace(f[0])})
+	var s struct{ Session string }
+	if code != http.StatusCreated || json.Unmarshal(raw, &s) != nil {
+		t.Fatalf("a session there: %d %s", code, raw)
+	}
+	x.waitTurnEnd(lifeTurn(t, x, s.Session, "claude", "write").Turn, "completed")
+	if b, err := os.ReadFile(filepath.Join(inside, "b.txt")); err != nil || len(b) == 0 {
+		t.Errorf("the turn's file: %q %v", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(inside, "a.txt")); err != nil || string(b) != "never applied\n" {
+		t.Errorf("what was there: %q %v", b, err)
+	}
+	sameTree(t, "the copy beside it", beside, was)
 }
 
 // TestXProcAnOldCopyIsNeverTouched: a copy 0.7.6 left, with its record, its
